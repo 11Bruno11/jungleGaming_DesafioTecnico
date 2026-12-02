@@ -14,6 +14,7 @@ const PADRAO_MOEDA = /^[A-Z]{3}$/;
 
 // Precisão larga: nenhuma operação entre valores de numeric(19,2) arredonda.
 const DecimalAmplo = Decimal.clone({ precision: 40 });
+const VALOR_MAXIMO = new DecimalAmplo('99999999999999999.99');
 
 export class Dinheiro {
   private constructor(
@@ -84,6 +85,13 @@ export class Dinheiro {
   // Sempre devolve uma nova instância: Dinheiro é imutável.
   // Zero é normalizado, para não existir -0.00.
   private criarNovo(valor: Decimal): Dinheiro {
+    if (valor.abs().gt(VALOR_MAXIMO)) {
+      throw new ErroDeDominio(
+        'AMOUNT_OUT_OF_RANGE',
+        'resultado da operação excede o limite de numeric(19,2)',
+      );
+    }
+
     return new Dinheiro(valor.isZero() ? new DecimalAmplo(0) : valor, this.moeda);
   }
 

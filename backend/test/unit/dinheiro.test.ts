@@ -61,6 +61,31 @@ describe('Dinheiro aritmética', () => {
     expect(resultado.toString()).toBe('-15.00');
   });
 
+  test('permite resultados exatamente nos limites positivo e negativo', () => {
+    const maximo = '99999999999999999.99';
+
+    expect(brl(maximo).somar(brl('0.00')).toString()).toBe(maximo);
+    expect(brl(maximo).inverter().toString()).toBe('-' + maximo);
+  });
+
+  test('rejeita soma acima do limite de numeric(19,2)', () => {
+    expect(
+      codigoDe(() =>
+        brl('99999999999999999.99').somar(brl('0.01')),
+      ),
+    ).toBe('AMOUNT_OUT_OF_RANGE');
+  });
+
+  test('rejeita resultado negativo abaixo do limite de numeric(19,2)', () => {
+    expect(
+      codigoDe(() =>
+        brl('99999999999999999.99')
+          .inverter()
+          .subtrair(brl('0.01')),
+      ),
+    ).toBe('AMOUNT_OUT_OF_RANGE');
+  });
+
   test('inverter troca o sinal', () => {
     expect(brl('25.00').inverter().toString()).toBe('-25.00');
   });

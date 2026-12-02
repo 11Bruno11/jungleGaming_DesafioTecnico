@@ -11,7 +11,7 @@
     "deploy": "nest deploy",
     "format": "prettier --write \"src/**/*.ts\" \"test/**/*.ts\"",
     "lint": "oxlint --type-aware src/ test/",
-    "orm": "mikro-orm --config ./src/mikro-orm.config.ts",
+    "orm": "mikro-orm --config=./src/mikro-orm.config.ts",
     "start": "bun src/main.ts",
     "start:dev": "bun --watch src/main.ts",
     "start:debug": "bun --inspect --watch src/main.ts",
@@ -20,7 +20,12 @@
     "test:watch": "bun test --watch",
     "test:unit": "bun test test/unit",
     "test:integration": "bun test test/integration",
-    "test:e2e": "bun test ./test/app.e2e.test.ts"
+    "test:e2e": "bun test ./test/app.e2e.test.ts",
+    "infra:filas": "bun src/infrastructure/messaging/create-queues.ts",
+    "db:migrar": "bun run orm migration:up",
+    "migration:up": "mikro-orm migration:up --config ./src/mikro-orm.config.ts",
+    "migration:down": "mikro-orm migration:down --config ./src/mikro-orm.config.ts",
+    "migration:list": "mikro-orm migration:list --config ./src/mikro-orm.config.ts"
   },
   "dependencies": {
     "@aws-sdk/client-sqs": "^3.1183.0",

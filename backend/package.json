@@ -18,7 +18,8 @@
     "start:prod": "bun dist/main.js",
     "test": "bun test",
     "test:watch": "bun test --watch",
-    "test:unit": "bun test src test/unit",
+    "test:unit": "bun test test/unit",
+    "test:integration": "bun test test/integration",
     "test:e2e": "bun test ./test/app.e2e.test.ts"
   },
   "dependencies": {

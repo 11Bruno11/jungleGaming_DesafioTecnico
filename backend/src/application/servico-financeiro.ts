@@ -354,7 +354,6 @@ export class ServicoFinanceiro {
         }
     }
 
-
     async processarAposta(
         chaveIdempotencia: string,
         dados: DadosAposta,
@@ -949,7 +948,6 @@ export class ServicoFinanceiro {
         };
     }
 
-
     async reprocessarReferenciasPendentes(): Promise<{
         processadas: number;
         rejeitadas: number;
@@ -1409,8 +1407,10 @@ export class ServicoFinanceiro {
 
             if (resultado === 'PROCESSADA') {
                 processadas++;
+                this.metricas.registrarReprocessamentoReferencia('processed');
             } else if (resultado === 'REJEITADA') {
                 rejeitadas++;
+                this.metricas.registrarReprocessamentoReferencia('rejected');
             }
         }
 
@@ -1721,7 +1721,7 @@ export class ServicoFinanceiro {
     }
 
     async reconciliarCarteira(walletId: string) {
-        return this.orm.em.fork().transactional(async (em) => {
+        const resultado = await this.orm.em.fork().transactional(async (em) => {
             const executor = this.criarExecutor(em);
 
             const carteiras = await executor.unsafe<{
@@ -1810,7 +1810,14 @@ export class ServicoFinanceiro {
 
             return resultado;
         });
+
+        this.metricas.registrarReconciliacao(
+            resultado.consistent ? 'consistent' : 'divergent',
+        );
+
+        return resultado;
     }
+
     private codigoPostgres(erro: unknown): string | undefined {
         if (
         typeof erro === 'object' &&
@@ -1824,6 +1831,3 @@ export class ServicoFinanceiro {
         return undefined;
     }
 }
-
-
-

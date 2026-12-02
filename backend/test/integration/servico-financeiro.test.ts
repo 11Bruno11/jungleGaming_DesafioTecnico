@@ -49,6 +49,7 @@ const banco = new SQL(databaseUrl);
 
 let orm: MikroORM;
 let servico: ServicoFinanceiro;
+let metricas: MetricasService;
 
 async function limparBanco(): Promise<void> {
   await banco.unsafe(
@@ -105,7 +106,8 @@ beforeAll(async () => {
     },
   });
 
-  servico = new ServicoFinanceiro(orm, new MetricasService());
+  metricas = new MetricasService();
+  servico = new ServicoFinanceiro(orm, metricas);
 });
 
 beforeEach(async () => {
@@ -704,6 +706,12 @@ describe('reconciliação financeira — PostgreSQL', () => {
       ledgerEntries: 2,
       consistent: true,
     });
+
+    const textoMetricas = await metricas.metricsText();
+
+    expect(textoMetricas).toMatch(
+      /wallet_reconciliations_total\{result="consistent"\} [1-9]\d*/,
+    );
   });
 
   test('identifica divergência sem corrigir o saldo automaticamente', async () => {
@@ -742,8 +750,13 @@ describe('reconciliação financeira — PostgreSQL', () => {
     );
 
     expect(carteiras[0].balance).toBe('90.00');
+    const textoMetricas = await metricas.metricsText();
+
+    expect(textoMetricas).toMatch(
+      /wallet_reconciliations_total\{result="divergent"\} [1-9]\d*/,
+    );
   });
-  
+
 });
 
 describe('reversões financeiras — PostgreSQL', () => {
@@ -1016,6 +1029,12 @@ describe('reversões financeiras — PostgreSQL', () => {
     expect(resultadoReprocessamento.processadas).toBe(1);
     expect(resultadoReprocessamento.rejeitadas).toBe(0);
 
+    const textoMetricas = await metricas.metricsText();
+
+    expect(textoMetricas).toMatch(
+      /wager_reference_reprocessing_total\{result="processed"\} [1-9]\d*/,
+    );
+
     const transacoes = await banco.unsafe<
       {
         status: string;
@@ -1050,7 +1069,6 @@ describe('reversões financeiras — PostgreSQL', () => {
 
     expect(lancamentos[0].total).toBe(1);
   });
-
 
   test('processa ROLLBACK de BET e devolve o valor debitado', async () => {
     const carteira = await criarCarteira('100.00');
@@ -1168,6 +1186,12 @@ describe('reversões financeiras — PostgreSQL', () => {
       processadas: 0,
       rejeitadas: 1,
     });
+
+    const textoMetricas = await metricas.metricsText();
+
+    expect(textoMetricas).toMatch(
+      /wager_reference_reprocessing_total\{result="rejected"\} [1-9]\d*/,
+    );
 
     const transacao = await banco.unsafe<
       {
@@ -1437,7 +1461,6 @@ describe('Inbox — integração com PostgreSQL', () => {
     expect(carteiraFinal.balance.amount).toBe('100.00');
   });
 });
-
 
 describe('consumidor SQS — integração com MiniStack e PostgreSQL', () => {
   test('consome uma BET, confirma a mensagem e registra o débito no banco', async () => {

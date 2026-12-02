@@ -52,6 +52,22 @@ export class MetricasService {
     registers: [this.registro],
   });
 
+  private readonly reprocessamentosReferenciaTotal =
+    new client.Counter({
+      name: 'wager_reference_reprocessing_total',
+      help: 'Referências pendentes concluídas pelo reprocessador, por resultado.',
+      labelNames: ['result'],
+      registers: [this.registro],
+    });
+
+  private readonly reconciliacoesCarteiraTotal =
+    new client.Counter({
+      name: 'wallet_reconciliations_total',
+      help: 'Reconciliações de carteira realizadas, por resultado.',
+      labelNames: ['result'],
+      registers: [this.registro],
+    });
+
   registrarTransacao(status: string, kind: string): void {
     this.transacoesTotal.inc({ status, kind });
   }
@@ -78,6 +94,18 @@ export class MetricasService {
 
   iniciarTemporizador(kind: string): () => void {
     return this.processamentoSegundos.startTimer({ kind });
+  }
+
+  registrarReprocessamentoReferencia(
+    resultado: 'processed' | 'rejected',
+  ): void {
+    this.reprocessamentosReferenciaTotal.inc({ result: resultado });
+  }
+
+  registrarReconciliacao(
+    resultado: 'consistent' | 'divergent',
+  ): void {
+    this.reconciliacoesCarteiraTotal.inc({ result: resultado });
   }
 
   async metricsText(): Promise<string> {

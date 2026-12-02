@@ -1,0 +1,1580 @@
+import {
+  afterAll,
+  beforeAll,
+  beforeEach,
+  describe,
+  expect,
+  test,
+} from 'bun:test';
+import { randomUUID } from 'node:crypto';
+import { SQL } from 'bun';
+import { ConflictException } from '@nestjs/common';
+import { MikroORM, PostgreSqlDriver } from '@mikro-orm/postgresql';
+
+import { ServicoFinanceiro } from '../../src/application/servico-financeiro.js';
+import { TipoAposta } from '../../src/domain/transacao-aposta.js';
+import {
+  CreateQueueCommand,
+  DeleteQueueCommand,
+  GetQueueAttributesCommand,
+  SendMessageCommand,
+  SQSClient,
+} from '@aws-sdk/client-sqs';
+import { ServicoConsumidorSqs } from '../../src/infrastructure/messaging/servico-consumidor-sqs.js';
+
+const databaseUrl = process.env.DATABASE_URL_TEST;
+
+if (!databaseUrl) {
+  throw new Error(
+    'DATABASE_URL_TEST não definida. Os testes exigem exclusivamente o banco app_test.',
+  );
+}
+
+let nomeBanco: string;
+
+try {
+  nomeBanco = new URL(databaseUrl).pathname.replace(/^\//, '');
+} catch {
+  throw new Error('DATABASE_URL_TEST contém uma URL inválida.');
+}
+
+if (nomeBanco !== 'app_test') {
+  throw new Error(
+    `Banco de testes inseguro: "${nomeBanco}". Esperado exclusivamente app_test.`,
+  );
+}
+
+const banco = new SQL(databaseUrl);
+
+let orm: MikroORM;
+let servico: ServicoFinanceiro;
+
+async function limparBanco(): Promise<void> {
+  await banco.unsafe(
+    `TRUNCATE
+      wallet_ledger_entries,
+      wager_transactions,
+      wallets,
+      inbox_messages,
+      outbox_messages
+    CASCADE`,
+  );
+}
+
+async function criarCarteira(saldoInicial = '100.00') {
+  const playerId = randomUUID();
+
+  const carteira = await servico.criarCarteira({
+    playerId,
+    initialBalance: {
+      amount: saldoInicial,
+      currency: 'BRL',
+    },
+  });
+
+  return { ...carteira, playerId };
+}
+
+function dadosAposta(
+  carteira: Awaited<ReturnType<typeof criarCarteira>>,
+  amount = '25.00',
+) {
+  return {
+    providerId: 'provedor-integracao',
+    externalTransactionId: randomUUID(),
+    playerId: carteira.playerId,
+    walletId: carteira.id,
+    roundId: 'rodada-integracao',
+    gameId: 'jogo-integracao',
+    kind: 'BET' as TipoAposta,
+    money: {
+      amount,
+      currency: 'BRL',
+    },
+  };
+}
+
+beforeAll(async () => {
+  orm = await MikroORM.init({
+    driver: PostgreSqlDriver,
+    clientUrl: databaseUrl,
+    entities: [],
+    discovery: {
+      warnWhenNoEntities: false,
+    },
+  });
+
+  servico = new ServicoFinanceiro(orm);
+});
+
+beforeEach(async () => {
+  await limparBanco();
+});
+
+afterAll(async () => {
+  if (orm) {
+    await orm.close(true);
+  }
+
+  await banco.close();
+});
+
+describe('serviço financeiro — integração com PostgreSQL', () => {
+  test('cria carteira e registra abertura no ledger e na outbox', async () => {
+    const carteira = await criarCarteira('100.00');
+
+    expect(carteira).toMatchObject({
+      playerId: expect.any(String),
+      balance: {
+        amount: '100.00',
+        currency: 'BRL',
+      },
+      version: 1,
+    });
+
+    const carteiras = await banco.unsafe<
+      { balance: string; version: number }[]
+    >(
+      `SELECT balance::text, version
+       FROM wallets
+       WHERE id = $1`,
+      [carteira.id],
+    );
+
+    expect(carteiras).toHaveLength(1);
+    expect(carteiras[0].balance).toBe('100.00');
+    expect(carteiras[0].version).toBe(1);
+
+    const lancamentos = await banco.unsafe<
+      { direction: string; amount: string; balance_before: string; balance_after: string }[]
+    >(
+      `SELECT direction, amount::text, balance_before::text, balance_after::text
+       FROM wallet_ledger_entries
+       WHERE wallet_id = $1`,
+      [carteira.id],
+    );
+
+    expect(lancamentos).toHaveLength(1);
+    expect(lancamentos[0]).toMatchObject({
+      direction: 'CREDIT',
+      amount: '100.00',
+      balance_before: '0.00',
+      balance_after: '100.00',
+    });
+
+    const eventos = await banco.unsafe<{ total: number }[]>(
+      `SELECT COUNT(*)::int AS total
+       FROM outbox_messages
+       WHERE aggregate_id = $1`,
+      [carteira.id],
+    );
+
+    expect(eventos[0].total).toBe(2);
+  });
+
+  test('processa BET, debita a carteira e registra o lançamento', async () => {
+    const carteira = await criarCarteira('100.00');
+    const aposta = dadosAposta(carteira, '30.00');
+
+    const resultado = await servico.processarAposta(
+      'chave-aposta-aprovada',
+      aposta,
+    );
+
+    expect(resultado).toMatchObject({
+      status: 'PROCESSED',
+      balance: {
+        amount: '70.00',
+        currency: 'BRL',
+      },
+      idempotentReplay: false,
+      httpStatus: 201,
+    });
+
+    const carteiras = await banco.unsafe<
+      { balance: string; version: number }[]
+    >(
+      `SELECT balance::text, version
+       FROM wallets
+       WHERE id = $1`,
+      [carteira.id],
+    );
+
+    expect(carteiras[0]).toMatchObject({
+      balance: '70.00',
+      version: 2,
+    });
+
+    const lancamentos = await banco.unsafe<
+      { direction: string; amount: string; balance_before: string; balance_after: string }[]
+    >(
+      `SELECT direction, amount::text, balance_before::text, balance_after::text
+       FROM wallet_ledger_entries
+       WHERE transaction_id = $1`,
+      [resultado.transactionId],
+    );
+
+    expect(lancamentos).toHaveLength(1);
+    expect(lancamentos[0]).toMatchObject({
+      direction: 'DEBIT',
+      amount: '30.00',
+      balance_before: '100.00',
+      balance_after: '70.00',
+    });
+
+    const eventos = await banco.unsafe<{ total: number }[]>(
+      `SELECT COUNT(*)::int AS total
+       FROM outbox_messages
+       WHERE aggregate_id = $1`,
+      [carteira.id],
+    );
+
+    // Dois eventos da abertura e dois da aposta.
+    expect(eventos[0].total).toBe(4);
+  });
+
+  test('rejeita BET sem saldo suficiente sem alterar saldo ou ledger', async () => {
+    const carteira = await criarCarteira('10.00');
+    const aposta = dadosAposta(carteira, '20.00');
+
+    const resultado = await servico.processarAposta(
+      'chave-saldo-insuficiente',
+      aposta,
+    );
+
+    expect(resultado).toMatchObject({
+      status: 'REJECTED',
+      failureCode: 'INSUFFICIENT_FUNDS',
+      balance: {
+        amount: '10.00',
+        currency: 'BRL',
+      },
+      idempotentReplay: false,
+      httpStatus: 422,
+    });
+
+    const carteiras = await banco.unsafe<
+      { balance: string; version: number }[]
+    >(
+      `SELECT balance::text, version
+       FROM wallets
+       WHERE id = $1`,
+      [carteira.id],
+    );
+
+    expect(carteiras[0]).toMatchObject({
+      balance: '10.00',
+      version: 1,
+    });
+
+    const lancamentos = await banco.unsafe<{ total: number }[]>(
+      `SELECT COUNT(*)::int AS total
+       FROM wallet_ledger_entries
+       WHERE wallet_id = $1`,
+      [carteira.id],
+    );
+
+    // Somente o crédito de abertura permanece no ledger.
+    expect(lancamentos[0].total).toBe(1);
+
+    const transacoes = await banco.unsafe<
+      { status: string; failure_code: string; observed_balance: string }[]
+    >(
+      `SELECT status, failure_code, observed_balance::text
+       FROM wager_transactions
+       WHERE id = $1`,
+      [resultado.transactionId],
+    );
+
+    expect(transacoes[0]).toMatchObject({
+      status: 'REJECTED',
+      failure_code: 'INSUFFICIENT_FUNDS',
+      observed_balance: '10.00',
+    });
+  });
+
+  test('reproduz o resultado sem novo débito quando a chave é repetida', async () => {
+    const carteira = await criarCarteira('100.00');
+    const aposta = dadosAposta(carteira, '25.00');
+
+    const primeiraResposta = await servico.processarAposta(
+      'chave-idempotente',
+      aposta,
+    );
+
+    const replay = await servico.processarAposta(
+      'chave-idempotente',
+      aposta,
+    );
+
+    expect(primeiraResposta.status).toBe('PROCESSED');
+
+    expect(replay).toMatchObject({
+      transactionId: primeiraResposta.transactionId,
+      status: 'PROCESSED',
+      balance: {
+        amount: '75.00',
+        currency: 'BRL',
+      },
+      idempotentReplay: true,
+      httpStatus: 200,
+    });
+
+    const carteiras = await banco.unsafe<{ balance: string; version: number }[]>(
+      `SELECT balance::text, version
+       FROM wallets
+       WHERE id = $1`,
+      [carteira.id],
+    );
+
+    expect(carteiras[0]).toMatchObject({
+      balance: '75.00',
+      version: 2,
+    });
+
+    const lancamentos = await banco.unsafe<{ total: number }[]>(
+      `SELECT COUNT(*)::int AS total
+       FROM wallet_ledger_entries
+       WHERE transaction_id = $1`,
+      [primeiraResposta.transactionId],
+    );
+
+    expect(lancamentos[0].total).toBe(1);
+  });
+
+  test('rejeita reutilizar a mesma chave com payload diferente', async () => {
+    const carteira = await criarCarteira('100.00');
+    const aposta = dadosAposta(carteira, '25.00');
+
+    await servico.processarAposta('chave-payload-diferente', aposta);
+
+    const apostaAlterada = {
+      ...aposta,
+      money: {
+        amount: '30.00',
+        currency: 'BRL',
+      },
+    };
+
+    await expect(
+      servico.processarAposta(
+        'chave-payload-diferente',
+        apostaAlterada,
+      ),
+    ).rejects.toBeInstanceOf(ConflictException);
+
+    const carteiras = await banco.unsafe<{ balance: string; version: number }[]>(
+      `SELECT balance::text, version
+       FROM wallets
+       WHERE id = $1`,
+      [carteira.id],
+    );
+
+    expect(carteiras[0]).toMatchObject({
+      balance: '75.00',
+      version: 2,
+    });
+  });
+});
+
+describe('concorrência financeira — PostgreSQL', () => {
+  test('duas BET simultâneas de 80 em saldo 100 processam apenas uma', async () => {
+    const carteira = await criarCarteira('100.00');
+
+    const apostaA = dadosAposta(carteira, '80.00');
+    const apostaB = dadosAposta(carteira, '80.00');
+
+    const [resultadoA, resultadoB] = await Promise.all([
+      servico.processarAposta('concorrencia-aposta-a', apostaA),
+      servico.processarAposta('concorrencia-aposta-b', apostaB),
+    ]);
+
+    const resultados = [resultadoA, resultadoB];
+
+    expect(
+      resultados.filter((resultado) => resultado.status === 'PROCESSED'),
+    ).toHaveLength(1);
+
+    expect(
+      resultados.filter((resultado) => resultado.status === 'REJECTED'),
+    ).toHaveLength(1);
+
+    const rejeitada = resultados.find(
+      (resultado) => resultado.status === 'REJECTED',
+    );
+
+    expect(rejeitada).toMatchObject({
+      failureCode: 'INSUFFICIENT_FUNDS',
+      httpStatus: 422,
+      balance: {
+        amount: '20.00',
+        currency: 'BRL',
+      },
+    });
+
+    const carteiras = await banco.unsafe<
+      { balance: string; version: number }[]
+    >(
+      `SELECT balance::text, version
+       FROM wallets
+       WHERE id = $1`,
+      [carteira.id],
+    );
+
+    expect(carteiras).toHaveLength(1);
+    expect(carteiras[0]).toMatchObject({
+      balance: '20.00',
+      version: 2,
+    });
+
+    const lancamentos = await banco.unsafe<
+      { total: number; total_debitado: string }[]
+    >(
+      `SELECT
+         COUNT(*)::int AS total,
+         COALESCE(SUM(amount), 0)::text AS total_debitado
+       FROM wallet_ledger_entries
+       WHERE wallet_id = $1
+         AND direction = 'DEBIT'`,
+      [carteira.id],
+    );
+
+    expect(lancamentos[0]).toMatchObject({
+      total: 1,
+      total_debitado: '80.00',
+    });
+
+    const transacoes = await banco.unsafe<
+      { status: string; total: number }[]
+    >(
+      `SELECT status, COUNT(*)::int AS total
+       FROM wager_transactions
+       WHERE wallet_id = $1
+         AND kind = 'BET'
+       GROUP BY status`,
+      [carteira.id],
+    );
+
+    expect(transacoes).toHaveLength(2);
+    expect(transacoes).toEqual(
+      expect.arrayContaining([
+        { status: 'PROCESSED', total: 1 },
+        { status: 'REJECTED', total: 1 },
+      ]),
+    );
+
+    const saldoNegativo = await banco.unsafe<{ total: number }[]>(
+      `SELECT COUNT(*)::int AS total
+       FROM wallets
+       WHERE id = $1
+         AND balance < 0`,
+      [carteira.id],
+    );
+
+    expect(saldoNegativo[0].total).toBe(0);
+  });
+});
+
+describe('idempotência concorrente — PostgreSQL', () => {
+  test('50 requisições simultâneas com a mesma chave geram apenas um débito', async () => {
+    const carteira = await criarCarteira('100.00');
+    const aposta = dadosAposta(carteira, '25.00');
+    const chave = 'mesma-chave-50-requisicoes';
+
+    const resultados = await Promise.all(
+      Array.from({ length: 50 }, () =>
+        servico.processarAposta(chave, aposta),
+      ),
+    );
+
+    expect(resultados).toHaveLength(50);
+
+    const originais = resultados.filter(
+      (resultado) => resultado.idempotentReplay === false,
+    );
+
+    const reproducoes = resultados.filter(
+      (resultado) => resultado.idempotentReplay === true,
+    );
+
+    expect(originais).toHaveLength(1);
+    expect(reproducoes).toHaveLength(49);
+
+    const transactionIds = new Set(
+      resultados.map((resultado) => resultado.transactionId),
+    );
+
+    expect(transactionIds.size).toBe(1);
+
+    for (const resultado of resultados) {
+      expect(resultado).toMatchObject({
+        status: 'PROCESSED',
+        balance: {
+          amount: '75.00',
+          currency: 'BRL',
+        },
+      });
+    }
+
+    const carteiras = await banco.unsafe<
+      { balance: string; version: number }[]
+    >(
+      `SELECT balance::text, version
+       FROM wallets
+       WHERE id = $1`,
+      [carteira.id],
+    );
+
+    expect(carteiras[0]).toMatchObject({
+      balance: '75.00',
+      version: 2,
+    });
+
+    const transacoes = await banco.unsafe<{ total: number }[]>(
+      `SELECT COUNT(*)::int AS total
+       FROM wager_transactions
+       WHERE idempotency_key = $1`,
+      [chave],
+    );
+
+    expect(transacoes[0].total).toBe(1);
+
+    const lancamentos = await banco.unsafe<
+      { total: number; total_debitado: string }[]
+    >(
+      `SELECT
+         COUNT(*)::int AS total,
+         COALESCE(SUM(amount), 0)::text AS total_debitado
+       FROM wallet_ledger_entries
+       WHERE wallet_id = $1
+         AND direction = 'DEBIT'`,
+      [carteira.id],
+    );
+
+    expect(lancamentos[0]).toMatchObject({
+      total: 1,
+      total_debitado: '25.00',
+    });
+  });
+});
+
+describe('consultas financeiras — PostgreSQL', () => {
+  test('consulta carteira pelo identificador', async () => {
+    const carteira = await criarCarteira('125.50');
+
+    const resultado = await servico.consultarCarteira(carteira.id);
+
+    expect(resultado).toMatchObject({
+      id: carteira.id,
+      playerId: carteira.playerId,
+      balance: {
+        amount: '125.50',
+        currency: 'BRL',
+      },
+      version: 1,
+    });
+
+    expect(resultado.createdAt).toBeTruthy();
+    expect(resultado.updatedAt).toBeTruthy();
+  });
+
+  test('consulta ledger com paginação por cursor sem repetir lançamentos', async () => {
+    const carteira = await criarCarteira('100.00');
+    const aposta = dadosAposta(carteira, '25.00');
+
+    await servico.processarAposta('consulta-ledger-paginado', aposta);
+
+    const primeiraPagina = await servico.consultarLedger(
+      carteira.id,
+      undefined,
+      '1',
+    );
+
+    expect(primeiraPagina.items).toHaveLength(1);
+    expect(primeiraPagina.nextCursor).toBeTruthy();
+
+    const segundaPagina = await servico.consultarLedger(
+      carteira.id,
+      primeiraPagina.nextCursor!,
+      '1',
+    );
+
+    expect(segundaPagina.items).toHaveLength(1);
+    expect(segundaPagina.nextCursor).toBeNull();
+
+    expect(primeiraPagina.items[0].id).not.toBe(
+      segundaPagina.items[0].id,
+    );
+
+    const ids = [
+      primeiraPagina.items[0].id,
+      segundaPagina.items[0].id,
+    ];
+
+    const idsBanco = await banco.unsafe<{ total: number }[]>(
+      `SELECT COUNT(*)::int AS total
+       FROM wallet_ledger_entries
+       WHERE wallet_id = $1
+         AND id = ANY($2::uuid[])`,
+      [carteira.id, ids],
+    );
+
+    expect(idsBanco[0].total).toBe(2);
+  });
+
+  test('rejeita cursor e limite inválidos', async () => {
+    const carteira = await criarCarteira();
+
+    await expect(
+      servico.consultarLedger(carteira.id, 'cursor-invalido'),
+    ).rejects.toThrow();
+
+    await expect(
+      servico.consultarLedger(carteira.id, undefined, '101'),
+    ).rejects.toThrow();
+  });
+
+  test('consulta transação pelo identificador interno e pelo provedor', async () => {
+    const carteira = await criarCarteira('100.00');
+    const aposta = dadosAposta(carteira, '25.00');
+
+    const resultado = await servico.processarAposta(
+      'consulta-transacao',
+      aposta,
+    );
+
+    const porId = await servico.consultarTransacao(
+      resultado.transactionId,
+    );
+
+    const porProvedor = await servico.consultarTransacaoPorProvedor(
+      aposta.providerId,
+      aposta.externalTransactionId,
+    );
+
+    expect(porId).toMatchObject({
+      transactionId: resultado.transactionId,
+      providerId: aposta.providerId,
+      externalTransactionId: aposta.externalTransactionId,
+      walletId: carteira.id,
+      kind: 'BET',
+      status: 'PROCESSED',
+      money: {
+        amount: '25.00',
+        currency: 'BRL',
+      },
+    });
+
+    expect(porProvedor).toMatchObject({
+      transactionId: resultado.transactionId,
+      providerId: aposta.providerId,
+      externalTransactionId: aposta.externalTransactionId,
+      status: 'PROCESSED',
+    });
+  });
+});
+
+describe('reconciliação financeira — PostgreSQL', () => {
+  test('confirma consistência entre saldo e ledger', async () => {
+    const carteira = await criarCarteira('100.00');
+
+    await servico.processarAposta(
+      'reconciliacao-consistente',
+      dadosAposta(carteira, '30.00'),
+    );
+
+    const resultado = await servico.reconciliarCarteira(carteira.id);
+
+    expect(resultado).toMatchObject({
+      walletId: carteira.id,
+      balance: {
+        amount: '70.00',
+        currency: 'BRL',
+      },
+      ledgerBalance: {
+        amount: '70.00',
+        currency: 'BRL',
+      },
+      difference: {
+        amount: '0.00',
+        currency: 'BRL',
+      },
+      version: 2,
+      ledgerEntries: 2,
+      consistent: true,
+    });
+  });
+
+  test('identifica divergência sem corrigir o saldo automaticamente', async () => {
+    const carteira = await criarCarteira('100.00');
+
+    await banco.unsafe(
+      `UPDATE wallets
+       SET balance = 90.00
+       WHERE id = $1`,
+      [carteira.id],
+    );
+
+    const resultado = await servico.reconciliarCarteira(carteira.id);
+
+    expect(resultado).toMatchObject({
+      balance: {
+        amount: '90.00',
+        currency: 'BRL',
+      },
+      ledgerBalance: {
+        amount: '100.00',
+        currency: 'BRL',
+      },
+      difference: {
+        amount: '-10.00',
+        currency: 'BRL',
+      },
+      consistent: false,
+    });
+
+    const carteiras = await banco.unsafe<{ balance: string }[]>(
+      `SELECT balance::text
+       FROM wallets
+       WHERE id = $1`,
+      [carteira.id],
+    );
+
+    expect(carteiras[0].balance).toBe('90.00');
+  });
+  
+});
+
+describe('reversões financeiras — PostgreSQL', () => {
+  test('processa REFUND de BET e devolve o saldo', async () => {
+    const carteira = await criarCarteira('100.00');
+    const aposta = dadosAposta(carteira, '25.00');
+
+    const bet = await servico.processarAposta(
+      'refund-bet-original',
+      aposta,
+    );
+
+    const refund = await servico.processarAposta(
+      'refund-bet-reversao',
+      {
+        ...dadosAposta(carteira, '25.00'),
+        kind: TipoAposta.Reembolso,
+        referenceExternalTransactionId:
+          aposta.externalTransactionId,
+      },
+    );
+
+    expect(bet.status).toBe('PROCESSED');
+
+    expect(refund).toMatchObject({
+      status: 'PROCESSED',
+      balance: {
+        amount: '100.00',
+        currency: 'BRL',
+      },
+      httpStatus: 201,
+    });
+
+    const lancamentos = await banco.unsafe<
+      { direction: string; amount: string }[]
+    >(
+      `SELECT direction, amount::text
+       FROM wallet_ledger_entries
+       WHERE wallet_id = $1
+       ORDER BY created_at`,
+      [carteira.id],
+    );
+
+    expect(lancamentos).toHaveLength(3);
+    expect(lancamentos[1]).toMatchObject({
+      direction: 'DEBIT',
+      amount: '25.00',
+    });
+    expect(lancamentos[2]).toMatchObject({
+      direction: 'CREDIT',
+      amount: '25.00',
+    });
+  });
+
+  test('processa ROLLBACK de WIN e debita o valor creditado', async () => {
+    const carteira = await criarCarteira('100.00');
+    const ganho = {
+      ...dadosAposta(carteira, '30.00'),
+      kind: TipoAposta.Ganho,
+    };
+
+    const win = await servico.processarAposta(
+      'rollback-win-original',
+      ganho,
+    );
+
+    const rollback = await servico.processarAposta(
+      'rollback-win-reversao',
+      {
+        ...dadosAposta(carteira, '30.00'),
+        kind: TipoAposta.Estorno,
+        referenceExternalTransactionId:
+          ganho.externalTransactionId,
+      },
+    );
+
+    expect(win).toMatchObject({
+      status: 'PROCESSED',
+      balance: { amount: '130.00', currency: 'BRL' },
+    });
+
+    expect(rollback).toMatchObject({
+      status: 'PROCESSED',
+      balance: { amount: '100.00', currency: 'BRL' },
+    });
+
+    const lancamentos = await banco.unsafe<
+      { direction: string; amount: string }[]
+    >(
+      `SELECT direction, amount::text
+       FROM wallet_ledger_entries
+       WHERE transaction_id = $1`,
+      [rollback.transactionId],
+    );
+
+    expect([...lancamentos]).toEqual([
+      { direction: 'DEBIT', amount: '30.00' },
+    ]);
+  });
+
+  test('rejeita REFUND quando a referência não é uma BET', async () => {
+    const carteira = await criarCarteira('100.00');
+    const ganho = {
+      ...dadosAposta(carteira, '20.00'),
+      kind: TipoAposta.Ganho,
+    };
+
+    await servico.processarAposta(
+      'refund-referencia-win-original',
+      ganho,
+    );
+
+    const refund = await servico.processarAposta(
+      'refund-referencia-win-invalida',
+      {
+        ...dadosAposta(carteira, '20.00'),
+        kind: TipoAposta.Reembolso,
+        referenceExternalTransactionId:
+          ganho.externalTransactionId,
+      },
+    );
+
+    expect(refund).toMatchObject({
+      status: 'REJECTED',
+      failureCode: 'INVALID_REFERENCE_KIND',
+      httpStatus: 422,
+    });
+
+    const lancamentos = await banco.unsafe<{ total: number }[]>(
+      `SELECT COUNT(*)::int AS total
+       FROM wallet_ledger_entries
+       WHERE transaction_id = $1`,
+      [refund.transactionId],
+    );
+
+    expect(lancamentos[0].total).toBe(0);
+  });
+
+  test('rejeita REFUND com valor diferente da transação original', async () => {
+    const carteira = await criarCarteira('100.00');
+    const aposta = dadosAposta(carteira, '25.00');
+
+    await servico.processarAposta(
+      'refund-valor-original',
+      aposta,
+    );
+
+    const refund = await servico.processarAposta(
+      'refund-valor-diferente',
+      {
+        ...dadosAposta(carteira, '20.00'),
+        kind: TipoAposta.Reembolso,
+        referenceExternalTransactionId:
+          aposta.externalTransactionId,
+      },
+    );
+
+    expect(refund).toMatchObject({
+      status: 'REJECTED',
+      failureCode: 'REFERENCE_AMOUNT_MISMATCH',
+      httpStatus: 422,
+    });
+  });
+
+  test('rejeita uma segunda reversão do mesmo tipo', async () => {
+    const carteira = await criarCarteira('100.00');
+    const aposta = dadosAposta(carteira, '25.00');
+
+    await servico.processarAposta(
+      'refund-duplicado-original',
+      aposta,
+    );
+
+    const primeira = await servico.processarAposta(
+      'refund-duplicado-primeiro',
+      {
+        ...dadosAposta(carteira, '25.00'),
+        kind: TipoAposta.Reembolso,
+        referenceExternalTransactionId:
+          aposta.externalTransactionId,
+      },
+    );
+
+    const segunda = await servico.processarAposta(
+      'refund-duplicado-segundo',
+      {
+        ...dadosAposta(carteira, '25.00'),
+        kind: TipoAposta.Reembolso,
+        referenceExternalTransactionId:
+          aposta.externalTransactionId,
+      },
+    );
+
+    expect(primeira.status).toBe('PROCESSED');
+
+    expect(segunda).toMatchObject({
+      status: 'REJECTED',
+      failureCode: 'REFERENCE_ALREADY_REVERSED',
+      httpStatus: 422,
+    });
+  });
+
+  test('mantém referência ausente pendente e a recupera quando aparece', async () => {
+    const carteira = await criarCarteira('100.00');
+    const externalReferenceId = randomUUID();
+
+    const dadosReembolso = {
+      ...dadosAposta(carteira, '25.00'),
+      kind: TipoAposta.Reembolso,
+      referenceExternalTransactionId: externalReferenceId,
+    };
+
+    const refund = await servico.processarAposta(
+      'refund-referencia-pendente',
+      dadosReembolso,
+    );
+
+    expect(refund).toMatchObject({
+      status: 'PENDING_REFERENCE',
+      httpStatus: 202,
+      balance: { amount: '100.00', currency: 'BRL' },
+    });
+
+    const replay = await servico.processarAposta(
+      'refund-referencia-pendente',
+      dadosReembolso,
+    );
+
+    expect(replay).toMatchObject({
+      transactionId: refund.transactionId,
+      status: 'PENDING_REFERENCE',
+      idempotentReplay: true,
+      httpStatus: 202,
+    });
+
+    const pendencias = await banco.unsafe<
+      { status: string; attempts: number }[]
+    >(
+      `SELECT status, attempts
+       FROM wager_transactions
+       WHERE id = $1`,
+      [refund.transactionId],
+    );
+
+    expect(pendencias[0]).toMatchObject({
+      status: 'PENDING_REFERENCE',
+      attempts: 1,
+    });
+
+    const apostaOriginal = {
+      ...dadosAposta(carteira, '25.00'),
+      externalTransactionId: externalReferenceId,
+    };
+
+    await servico.processarAposta(
+      'refund-referencia-original-chegou',
+      apostaOriginal,
+    );
+
+    await banco.unsafe(
+      `UPDATE wager_transactions
+       SET next_attempt_at = now()
+       WHERE id = $1`,
+      [refund.transactionId],
+    );
+
+    const resultadoReprocessamento =
+      await servico.reprocessarReferenciasPendentes();
+
+    expect(resultadoReprocessamento.processadas).toBe(1);
+    expect(resultadoReprocessamento.rejeitadas).toBe(0);
+
+    const transacoes = await banco.unsafe<
+      {
+        status: string;
+        reference_transaction_id: string;
+        observed_balance: string;
+      }[]
+    >(
+      `SELECT status, reference_transaction_id,
+              observed_balance::text
+       FROM wager_transactions
+       WHERE id = $1`,
+      [refund.transactionId],
+    );
+
+    expect(transacoes[0]).toMatchObject({
+      status: 'PROCESSED',
+      observed_balance: '100.00',
+    });
+
+    expect(transacoes[0].reference_transaction_id).toBeTruthy();
+
+    const carteiraFinal = await servico.consultarCarteira(carteira.id);
+
+    expect(carteiraFinal.balance.amount).toBe('100.00');
+
+    const lancamentos = await banco.unsafe<{ total: number }[]>(
+      `SELECT COUNT(*)::int AS total
+       FROM wallet_ledger_entries
+       WHERE transaction_id = $1`,
+      [refund.transactionId],
+    );
+
+    expect(lancamentos[0].total).toBe(1);
+  });
+
+
+  test('processa ROLLBACK de BET e devolve o valor debitado', async () => {
+    const carteira = await criarCarteira('100.00');
+    const aposta = dadosAposta(carteira, '25.00');
+
+    const bet = await servico.processarAposta(
+      'rollback-bet-original',
+      aposta,
+    );
+
+    const rollback = await servico.processarAposta(
+      'rollback-bet-reversao',
+      {
+        ...dadosAposta(carteira, '25.00'),
+        kind: TipoAposta.Estorno,
+        referenceExternalTransactionId: aposta.externalTransactionId,
+      },
+    );
+
+    expect(bet).toMatchObject({
+      status: 'PROCESSED',
+      balance: { amount: '75.00', currency: 'BRL' },
+    });
+
+    expect(rollback).toMatchObject({
+      status: 'PROCESSED',
+      balance: { amount: '100.00', currency: 'BRL' },
+    });
+
+    const lancamentos = await banco.unsafe<
+      { direction: string; amount: string }[]
+    >(
+      `SELECT direction, amount::text
+       FROM wallet_ledger_entries
+       WHERE transaction_id = $1`,
+      [rollback.transactionId],
+    );
+
+    expect([...lancamentos]).toEqual([
+      { direction: 'CREDIT', amount: '25.00' },
+    ]);
+  });
+
+  test('rejeita reversão quando não há saldo suficiente', async () => {
+    const carteira = await criarCarteira('100.00');
+
+    const ganho = {
+      ...dadosAposta(carteira, '30.00'),
+      kind: TipoAposta.Ganho,
+    };
+
+    await servico.processarAposta('rollback-insuficiente-win', ganho);
+
+    await servico.processarAposta(
+      'rollback-insuficiente-bet',
+      dadosAposta(carteira, '130.00'),
+    );
+
+    const rollback = await servico.processarAposta(
+      'rollback-insuficiente-reversao',
+      {
+        ...dadosAposta(carteira, '30.00'),
+        kind: TipoAposta.Estorno,
+        referenceExternalTransactionId: ganho.externalTransactionId,
+      },
+    );
+
+    expect(rollback).toMatchObject({
+      status: 'REJECTED',
+      failureCode: 'REVERSAL_INSUFFICIENT_FUNDS',
+      httpStatus: 422,
+      balance: { amount: '0.00', currency: 'BRL' },
+    });
+
+    const lancamentos = await banco.unsafe<{ total: number }[]>(
+      `SELECT COUNT(*)::int AS total
+       FROM wallet_ledger_entries
+       WHERE transaction_id = $1`,
+      [rollback.transactionId],
+    );
+
+    expect(lancamentos[0].total).toBe(0);
+
+    const carteiraFinal = await servico.consultarCarteira(carteira.id);
+    expect(carteiraFinal.balance.amount).toBe('0.00');
+  });
+
+  test('rejeita referência não encontrada após esgotar as tentativas', async () => {
+    const carteira = await criarCarteira('100.00');
+
+    const dadosReembolso = {
+      ...dadosAposta(carteira, '25.00'),
+      kind: TipoAposta.Reembolso,
+      referenceExternalTransactionId: randomUUID(),
+    };
+
+    const refund = await servico.processarAposta(
+      'refund-referencia-esgotada',
+      dadosReembolso,
+    );
+
+    expect(refund.status).toBe('PENDING_REFERENCE');
+
+    await banco.unsafe(
+      `UPDATE wager_transactions
+       SET attempts = 5,
+           next_attempt_at = now()
+       WHERE id = $1`,
+      [refund.transactionId],
+    );
+
+    const resultado = await servico.reprocessarReferenciasPendentes();
+
+    expect(resultado).toEqual({
+      processadas: 0,
+      rejeitadas: 1,
+    });
+
+    const transacao = await banco.unsafe<
+      {
+        status: string;
+        failure_code: string;
+        next_attempt_at: Date | null;
+      }[]
+    >(
+      `SELECT status, failure_code, next_attempt_at
+       FROM wager_transactions
+       WHERE id = $1`,
+      [refund.transactionId],
+    );
+
+    expect(transacao[0]).toMatchObject({
+      status: 'REJECTED',
+      failure_code: 'REFERENCE_NOT_FOUND',
+      next_attempt_at: null,
+    });
+
+    const eventos = await banco.unsafe<{ total: number }[]>(
+      `SELECT COUNT(*)::int AS total
+       FROM outbox_messages
+       WHERE aggregate_id = $1
+       AND event_type = 'WagerTransactionRejected'`,
+      [carteira.id],
+    );
+
+    expect(eventos[0].total).toBeGreaterThanOrEqual(1);
+
+    const carteiraFinal = await servico.consultarCarteira(carteira.id);
+    expect(carteiraFinal.balance.amount).toBe('100.00');
+  });
+
+  test('duas reversões simultâneas da mesma BET geram apenas um crédito', async () => {
+    const carteira = await criarCarteira('100.00');
+    const aposta = dadosAposta(carteira, '25.00');
+
+    await servico.processarAposta(
+      'refund-concorrente-original',
+      aposta,
+    );
+
+    const resultados = await Promise.all([
+      servico.processarAposta(
+        'refund-concorrente-um',
+        {
+          ...dadosAposta(carteira, '25.00'),
+          kind: TipoAposta.Reembolso,
+          referenceExternalTransactionId: aposta.externalTransactionId,
+        },
+      ),
+      servico.processarAposta(
+        'refund-concorrente-dois',
+        {
+          ...dadosAposta(carteira, '25.00'),
+          kind: TipoAposta.Reembolso,
+          referenceExternalTransactionId: aposta.externalTransactionId,
+        },
+      ),
+    ]);
+
+    expect(
+      resultados.filter((resultado) => resultado.status === 'PROCESSED'),
+    ).toHaveLength(1);
+
+    expect(
+      resultados.filter((resultado) => resultado.status === 'REJECTED'),
+    ).toHaveLength(1);
+
+    const carteiraFinal = await servico.consultarCarteira(carteira.id);
+    expect(carteiraFinal.balance.amount).toBe('100.00');
+
+    const lancamentos = await banco.unsafe<{ total: number }[]>(
+      `SELECT COUNT(*)::int AS total
+       FROM wallet_ledger_entries
+       WHERE wallet_id = $1
+       AND direction = 'CREDIT'
+       AND transaction_id IN (
+         SELECT id
+         FROM wager_transactions
+         WHERE reference_external_transaction_id = $2
+         AND kind = 'REFUND'
+         AND status = 'PROCESSED'
+       )`,
+      [carteira.id, aposta.externalTransactionId],
+    );
+
+    expect(lancamentos[0].total).toBe(1);
+  });
+});
+
+describe('Inbox — integração com PostgreSQL', () => {
+  test('registra a mensagem e o processamento financeiro atomicamente', async () => {
+    const carteira = await criarCarteira('100.00');
+    const aposta = dadosAposta(carteira, '30.00');
+
+    const resultado = await servico.processarAposta(
+      'inbox-processamento-normal',
+      aposta,
+      'correlation-inbox-normal',
+      {
+        consumerName: 'wager-transactions-v1',
+        messageId: 'mensagem-inbox-normal',
+      },
+    );
+
+    expect(resultado.status).toBe('PROCESSED');
+
+    const mensagens = await banco.unsafe<
+      {
+        consumer_name: string;
+        message_id: string;
+        payload_hash: string;
+        processed_at: Date | null;
+      }[]
+    >(
+      `SELECT consumer_name, message_id, payload_hash, processed_at
+       FROM inbox_messages
+       WHERE consumer_name = $1
+       AND message_id = $2`,
+      ['wager-transactions-v1', 'mensagem-inbox-normal'],
+    );
+
+    expect(mensagens).toHaveLength(1);
+    expect(mensagens[0].payload_hash).toBeTruthy();
+    expect(mensagens[0].processed_at).not.toBeNull();
+
+    const carteiraFinal = await servico.consultarCarteira(carteira.id);
+    expect(carteiraFinal.balance.amount).toBe('70.00');
+  });
+
+  test('redelivery da mesma mensagem não duplica o débito', async () => {
+    const carteira = await criarCarteira('100.00');
+    const aposta = dadosAposta(carteira, '30.00');
+
+    const inbox = {
+      consumerName: 'wager-transactions-v1',
+      messageId: 'mensagem-inbox-redelivery',
+    };
+
+    const primeira = await servico.processarAposta(
+      'inbox-redelivery',
+      aposta,
+      undefined,
+      inbox,
+    );
+
+    const segunda = await servico.processarAposta(
+      'inbox-redelivery',
+      aposta,
+      undefined,
+      inbox,
+    );
+
+    expect(primeira.status).toBe('PROCESSED');
+    expect(primeira.idempotentReplay).toBe(false);
+
+    expect(segunda.status).toBe('PROCESSED');
+    expect(segunda.idempotentReplay).toBe(true);
+    expect(segunda.transactionId).toBe(primeira.transactionId);
+    expect(segunda.balance.amount).toBe('70.00');
+
+    const mensagens = await banco.unsafe<{ total: number }[]>(
+      `SELECT COUNT(*)::int AS total
+       FROM inbox_messages
+       WHERE consumer_name = $1
+       AND message_id = $2`,
+      [inbox.consumerName, inbox.messageId],
+    );
+
+    expect(mensagens[0].total).toBe(1);
+
+    const lancamentos = await banco.unsafe<{ total: number }[]>(
+      `SELECT COUNT(*)::int AS total
+       FROM wallet_ledger_entries
+       WHERE transaction_id = $1`,
+      [primeira.transactionId],
+    );
+
+    expect(lancamentos[0].total).toBe(1);
+
+    const carteiraFinal = await servico.consultarCarteira(carteira.id);
+    expect(carteiraFinal.balance.amount).toBe('70.00');
+  });
+
+  test('rejeita reutilizar MessageId com conteúdo diferente', async () => {
+    const carteira = await criarCarteira('100.00');
+    const aposta = dadosAposta(carteira, '30.00');
+
+    const inbox = {
+      consumerName: 'wager-transactions-v1',
+      messageId: 'mensagem-inbox-conflito',
+    };
+
+    await servico.processarAposta(
+      'inbox-message-id-conflito',
+      aposta,
+      undefined,
+      inbox,
+    );
+
+    const apostaAlterada = {
+      ...aposta,
+      money: {
+        amount: '40.00',
+        currency: 'BRL',
+      },
+    };
+
+    await expect(
+      servico.processarAposta(
+        'inbox-message-id-conflito',
+        apostaAlterada,
+        undefined,
+        inbox,
+      ),
+    ).rejects.toBeInstanceOf(ConflictException);
+
+    const carteiraFinal = await servico.consultarCarteira(carteira.id);
+    expect(carteiraFinal.balance.amount).toBe('70.00');
+
+    const mensagens = await banco.unsafe<{ total: number }[]>(
+      `SELECT COUNT(*)::int AS total
+       FROM inbox_messages
+       WHERE consumer_name = $1
+       AND message_id = $2`,
+      [inbox.consumerName, inbox.messageId],
+    );
+
+    expect(mensagens[0].total).toBe(1);
+  });
+
+  test('rollback financeiro também desfaz a inserção no Inbox', async () => {
+    const carteira = await criarCarteira('100.00');
+
+    const aposta = {
+      ...dadosAposta(carteira, '30.00'),
+      walletId: randomUUID(),
+    };
+
+    const inbox = {
+      consumerName: 'wager-transactions-v1',
+      messageId: 'mensagem-inbox-rollback',
+    };
+
+    await expect(
+      servico.processarAposta(
+        'inbox-rollback',
+        aposta,
+        undefined,
+        inbox,
+      ),
+    ).rejects.toThrow();
+
+    const mensagens = await banco.unsafe<{ total: number }[]>(
+      `SELECT COUNT(*)::int AS total
+       FROM inbox_messages
+       WHERE consumer_name = $1
+       AND message_id = $2`,
+      [inbox.consumerName, inbox.messageId],
+    );
+
+    expect(mensagens[0].total).toBe(0);
+
+    const carteiraFinal = await servico.consultarCarteira(carteira.id);
+    expect(carteiraFinal.balance.amount).toBe('100.00');
+  });
+});
+
+
+describe('consumidor SQS — integração com MiniStack e PostgreSQL', () => {
+  test('consome uma BET, confirma a mensagem e registra o débito no banco', async () => {
+    const cliente = new SQSClient({
+      endpoint: process.env.AWS_ENDPOINT ?? 'http://localhost:4566',
+      region: process.env.AWS_REGION ?? 'us-east-1',
+      credentials: {
+        accessKeyId: process.env.AWS_ACCESS_KEY_ID ?? 'test',
+        secretAccessKey: process.env.AWS_SECRET_ACCESS_KEY ?? 'test',
+      },
+    });
+
+    const nomeFila =
+      `wager-consumer-test-${randomUUID().replaceAll('-', '')}.fifo`;
+
+    let urlFila: string | undefined;
+    let consumidor: ServicoConsumidorSqs | undefined;
+
+    const urlAnterior = process.env.AWS_TRANSACTIONS_QUEUE_URL;
+
+    try {
+      const respostaFila = await cliente.send(
+        new CreateQueueCommand({
+          QueueName: nomeFila,
+          Attributes: {
+            FifoQueue: 'true',
+            ContentBasedDeduplication: 'false',
+            VisibilityTimeout: '120',
+          },
+        }),
+      );
+
+      urlFila = respostaFila.QueueUrl;
+
+      if (!urlFila) {
+        throw new Error('O MiniStack não retornou a URL da fila de teste.');
+      }
+
+      process.env.AWS_TRANSACTIONS_QUEUE_URL = urlFila;
+
+      const carteira = await criarCarteira('100.00');
+      const aposta = dadosAposta(carteira, '30.00');
+
+      const envio = await cliente.send(
+        new SendMessageCommand({
+          QueueUrl: urlFila,
+          MessageBody: JSON.stringify({
+            ...aposta,
+            correlationId: 'correlation-consumidor-integracao',
+          }),
+          MessageGroupId: 'grupo-integracao',
+          MessageDeduplicationId: randomUUID(),
+        }),
+      );
+
+      expect(envio.MessageId).toBeTruthy();
+
+      consumidor = new ServicoConsumidorSqs(servico);
+
+      await consumidor.consumirMensagens();
+
+      const carteiraFinal = await servico.consultarCarteira(carteira.id);
+
+      expect(carteiraFinal.balance.amount).toBe('70.00');
+
+      const transacoes = await banco.unsafe<{ id: string }[]>(
+        `SELECT id
+         FROM wager_transactions
+         WHERE external_transaction_id = $1`,
+        [aposta.externalTransactionId],
+      );
+
+      expect(transacoes).toHaveLength(1);
+
+      const lancamentos = await banco.unsafe<{ total: number }[]>(
+        `SELECT COUNT(*)::int AS total
+         FROM wallet_ledger_entries
+         WHERE transaction_id = $1
+         AND direction = 'DEBIT'`,
+        [transacoes[0].id],
+      );
+
+      expect(lancamentos[0].total).toBe(1);
+
+      const mensagensInbox = await banco.unsafe<
+        { total: number; processadas: number }[]
+      >(
+        `SELECT
+           COUNT(*)::int AS total,
+           COUNT(processed_at)::int AS processadas
+         FROM inbox_messages
+         WHERE consumer_name = $1
+         AND message_id = $2`,
+        ['wager-transactions-v1', envio.MessageId],
+      );
+
+      expect(mensagensInbox[0].total).toBe(1);
+      expect(mensagensInbox[0].processadas).toBe(1);
+
+      const atributosFila = await cliente.send(
+        new GetQueueAttributesCommand({
+          QueueUrl: urlFila,
+          AttributeNames: [
+            'ApproximateNumberOfMessages',
+            'ApproximateNumberOfMessagesNotVisible',
+          ],
+        }),
+      );
+
+      expect(
+        Number(atributosFila.Attributes?.ApproximateNumberOfMessages ?? 0),
+      ).toBe(0);
+
+      expect(
+        Number(
+          atributosFila.Attributes?.ApproximateNumberOfMessagesNotVisible ?? 0,
+        ),
+      ).toBe(0);
+    } finally {
+      if (consumidor) {
+        await consumidor.onModuleDestroy();
+      }
+
+      if (urlFila) {
+        await cliente.send(
+          new DeleteQueueCommand({
+            QueueUrl: urlFila,
+          }),
+        );
+      }
+
+      if (urlAnterior === undefined) {
+        delete process.env.AWS_TRANSACTIONS_QUEUE_URL;
+      } else {
+        process.env.AWS_TRANSACTIONS_QUEUE_URL = urlAnterior;
+      }
+
+      cliente.destroy();
+    }
+  });
+});

@@ -15,6 +15,8 @@ import { ServicoPublicacaoOutbox } from './infrastructure/messaging/servico-publ
 import { ServicoFinanceiro } from './application/servico-financeiro.js';
 import { ServicoReprocessamentoReferencias } from './infrastructure/messaging/servico-reprocessamento-referencias.js';
 import { ServicoConsumidorSqs } from './infrastructure/messaging/servico-consumidor-sqs.js';
+import { MetricasController } from './infrastructure/observabilidade/metricas.controller.js';
+import { MetricasService } from './infrastructure/observabilidade/metricas.service.js';
 
 @Module({
   imports: [
@@ -41,7 +43,7 @@ import { ServicoConsumidorSqs } from './infrastructure/messaging/servico-consumi
       }),
     }),
   ],
-  controllers: [AppController, SaudeController, WageringController],
+  controllers: [AppController, SaudeController, WageringController, MetricasController],
   providers: [
     AppService,
     VerificadorSaudeService,
@@ -49,6 +51,7 @@ import { ServicoConsumidorSqs } from './infrastructure/messaging/servico-consumi
     ServicoFinanceiro,
     ServicoReprocessamentoReferencias,
     ServicoConsumidorSqs,
+    MetricasService,
     { provide: APP_GUARD, useClass: AuthGuard },
   ],
 })

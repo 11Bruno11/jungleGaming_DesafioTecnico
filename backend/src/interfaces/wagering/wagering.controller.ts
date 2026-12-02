@@ -24,6 +24,7 @@ import type { Response } from 'express';
 
 import { TipoAposta } from '../../domain/transacao-aposta.js';
 import { ServicoFinanceiro } from '../../application/servico-financeiro.js';
+import { MetricasService } from '../../infrastructure/observabilidade/metricas.service.js';
 
 class DinheiroDto {
   @IsString()
@@ -94,7 +95,10 @@ class CriarApostaDto {
 
 @Controller()
 export class WageringController {
-  constructor(private readonly financeiro: ServicoFinanceiro) {}
+    constructor(
+    private readonly financeiro: ServicoFinanceiro,
+    private readonly metricas: MetricasService,
+  ) {}
 
   @Post('wallets')
   async criarCarteira(@Body() dados: CriarCarteiraDto) {
@@ -153,11 +157,18 @@ export class WageringController {
     @Headers('x-correlation-id') correlationId: string | undefined,
     @Res({ passthrough: true }) resposta: Response,
   ) {
+    const pararTemporizador = this.metricas.iniciarTemporizador(dados.kind);
     const resultado = await this.financeiro.processarAposta(
       chave,
       dados,
       correlationId,
     );
+    pararTemporizador();
+
+    this.metricas.registrarTransacao(resultado.status, dados.kind);
+    if (resultado.idempotentReplay) {
+      this.metricas.registrarDuplicata('http');
+    }
 
     resposta.status(resultado.httpStatus);
 

@@ -13,6 +13,7 @@ import { WagerTransactionRejected } from '../domain/eventos/wager-transaction-re
 import { WalletBalanceChanged } from '../domain/eventos/wallet-balance-changed.js';
 
 import { WagerTransactionPendingReference } from '../domain/eventos/wager-transaction-pending-reference.js';
+import { MetricasService } from '../infrastructure/observabilidade/metricas.service.js';
 
 interface LinhaCarteira {
     id: string;
@@ -73,7 +74,10 @@ export class ServicoFinanceiro {
     private readonly repositorioOutbox = new RepositorioOutbox();
     private readonly logger = new Logger(ServicoFinanceiro.name);
 
-    constructor(private readonly orm: MikroORM) {}
+    constructor(
+        private readonly orm: MikroORM,
+        private readonly metricas: MetricasService,
+    ) {}
 
     private criarExecutor(em: Parameters<Parameters<typeof this.orm.em.transactional>[0]>[0],): ExecutorSqlOutbox {
     const contexto = em.getTransactionContext();
@@ -860,6 +864,8 @@ export class ServicoFinanceiro {
             });
         } catch (erro) {
             if (this.codigoPostgres(erro) === '23505') {
+                this.metricas.registrarConflitoDeLock();
+
                 const existente = await this.orm.em.getConnection()
                     .execute<LinhaTransacao>(
                         `SELECT id, status, payload_hash, observed_balance,

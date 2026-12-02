@@ -107,3 +107,19 @@ Planejado para o Dia 2:
 - Os testes de integração usam o banco de desenvolvimento e apagam as tabelas antes de cada teste. Planejado: banco separado para testes.
 - Autenticação não implementada. O desafio dá peso zero a ela. Desenho previsto: validação de JWT por JWKS de um provedor de identidade externo, com endpoints de health abertos.
 - Sem teste de carga ainda.
+
+
+## 12. Persistência da infraestrutura local
+
+O ambiente local utiliza Docker Compose para executar PostgreSQL 16 e MiniStack.
+
+- PostgreSQL utiliza o volume nomeado `postgres_data`, montado em `/var/lib/postgresql/data`.
+- MiniStack utiliza o volume nomeado `ministack_state`, montado em `/tmp/ministack-state`.
+- A persistência do MiniStack é habilitada por `PERSIST_STATE=1`, com o diretório definido por `STATE_DIR=/tmp/ministack-state`.
+- O serviço MiniStack utiliza `restart: unless-stopped`.
+
+**Validação realizada:** as três filas (`wager-transactions.fifo`, `wager-transactions-dlq.fifo` e `wager-events.fifo`) foram criadas, o MiniStack foi parado normalmente e iniciado novamente. As três filas foram restauradas sem executar novamente o script de criação.
+
+O endpoint `/health/ready` retornou HTTP 200 após a recuperação, com PostgreSQL e SQS saudáveis.
+
+**Limitação:** ainda não foram validados cenários de encerramento abrupto, falha de energia ou corrupção dos arquivos de estado.

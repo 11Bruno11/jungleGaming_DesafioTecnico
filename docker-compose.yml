@@ -1,3 +1,4 @@
+
 services:
   postgres:
     image: postgres:16
@@ -19,6 +20,13 @@ services:
     image: ministackorg/ministack
     ports:
       - "4566:4566"
+    environment:
+      PERSIST_STATE: "1"
+      STATE_DIR: /tmp/ministack-state
+    volumes:
+      - ministack_state:/tmp/ministack-state
+    restart: unless-stopped
 
 volumes:
   postgres_data:
+  ministack_state:

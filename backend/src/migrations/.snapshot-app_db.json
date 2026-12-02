@@ -679,11 +679,12 @@
         },
         {
           "columnNames": [
-            "reference_transaction_id"
+            "reference_transaction_id",
+            "kind"
           ],
-          "composite": false,
+          "composite": true,
           "constraint": false,
-          "keyName": "wt_one_reversal_per_reference",
+          "keyName": "wt_one_reversal_per_reference_kind",
           "primary": false,
           "unique": true,
           "where": "(kind = ANY (ARRAY['REFUND'::text, 'ROLLBACK'::text])) AND (status = 'PROCESSED'::text)"

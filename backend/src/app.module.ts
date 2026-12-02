@@ -43,7 +43,12 @@ import { MetricasService } from './infrastructure/observabilidade/metricas.servi
       }),
     }),
   ],
-  controllers: [AppController, SaudeController, WageringController, MetricasController],
+  controllers: [
+    AppController,
+    SaudeController,
+    WageringController,
+    MetricasController,
+  ],
   providers: [
     AppService,
     VerificadorSaudeService,

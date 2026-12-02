@@ -10,17 +10,16 @@
     "build": "nest build",
     "deploy": "nest deploy",
     "format": "prettier --write \"src/**/*.ts\" \"test/**/*.ts\"",
-    "start": "nest start",
-    "start:dev": "nest start --watch",
-    "start:debug": "nest start --debug --watch",
-    "start:prod": "node dist/main",
     "lint": "oxlint --type-aware src/ test/",
     "orm": "mikro-orm --config ./src/mikro-orm.config.ts",
-    "test": "vitest run",
-    "test:watch": "vitest",
-    "test:cov": "vitest run --coverage",
-    "test:debug": "vitest --inspect-brk --no-file-parallelism",
-    "test:e2e": "vitest run --config ./vitest.config.e2e.ts"
+    "start": "bun src/main.ts",
+    "start:dev": "bun --watch src/main.ts",
+    "start:debug": "bun --inspect --watch src/main.ts",
+    "start:prod": "bun dist/main.js",
+    "test": "bun test",
+    "test:watch": "bun test --watch",
+    "test:unit": "bun test src",
+    "test:e2e": "bun test ./test/app.e2e.test.ts"
   },
   "dependencies": {
     "@aws-sdk/client-sqs": "^3.1183.0",
@@ -52,7 +51,6 @@
     "@types/express": "^5.0.0",
     "@types/node": "^24.0.0",
     "@types/supertest": "^7.0.0",
-    "@vitest/coverage-v8": "^4.1.2",
     "dotenv": "^18.0.10",
     "oxlint": "^1.58.0",
     "oxlint-tsgolint": "^7.0.2001",
@@ -60,8 +58,6 @@
     "source-map-support": "^0.5.21",
     "supertest": "^7.0.0",
     "tsx": "^4.23.15",
-    "typescript": "^6.0.2",
-    "vite": "^8.0.0",
-    "vitest": "^4.1.2"
+    "typescript": "^6.0.2"
   }
 }

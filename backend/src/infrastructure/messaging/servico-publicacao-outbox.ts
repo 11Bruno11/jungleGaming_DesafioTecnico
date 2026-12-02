@@ -32,9 +32,9 @@ export class ServicoPublicacaoOutbox implements OnModuleDestroy {
       consulta: string,
       parametros?: unknown[],
     ): Promise<T[]> => {
-      const resultado = await this.orm.em
-        .getConnection()
-        .execute<T>(consulta, parametros, 'all');
+      const resultado: unknown = await this.orm.em
+          .getConnection()
+          .execute(consulta, parametros, 'all');
 
       if (Array.isArray(resultado)) {
         return resultado as T[];

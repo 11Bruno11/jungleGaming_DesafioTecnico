@@ -3,12 +3,14 @@ import { APP_GUARD } from '@nestjs/core';
 import { ConfigModule, ConfigService } from '@nestjs/config';
 import { MikroOrmModule } from '@mikro-orm/nestjs';
 import { PostgreSqlDriver } from '@mikro-orm/postgresql';
+import { ScheduleModule } from '@nestjs/schedule';
 
 import { AppController } from './app.controller.js';
 import { AppService } from './app.service.js';
 import { SaudeController } from './interfaces/saude/saude.controller.js';
 import { AuthGuard } from './interfaces/auth/auth.guard.js';
 import { VerificadorSaudeService } from './infrastructure/saude/verificador-saude.service.js';
+import { ServicoPublicacaoOutbox } from './infrastructure/messaging/servico-publicacao-outbox.js';
 
 @Module({
   imports: [
@@ -16,6 +18,8 @@ import { VerificadorSaudeService } from './infrastructure/saude/verificador-saud
       isGlobal: true,
       envFilePath: '.env',
     }),
+
+    ScheduleModule.forRoot(),
 
     MikroOrmModule.forRootAsync({
       driver: PostgreSqlDriver,
@@ -37,6 +41,7 @@ import { VerificadorSaudeService } from './infrastructure/saude/verificador-saud
   providers: [
     AppService,
     VerificadorSaudeService,
+    ServicoPublicacaoOutbox,
     {
       provide: APP_GUARD,
       useClass: AuthGuard,

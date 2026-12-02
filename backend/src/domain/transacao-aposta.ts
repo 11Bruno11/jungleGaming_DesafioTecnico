@@ -1,5 +1,6 @@
 import { Dinheiro } from './dinheiro.js';
 import { ErroDeDominio } from './erro-dominio.js';
+import type { DirecaoLancamento } from './lancamento-razao.js';
 
 // Valores do contrato do README (API, fila e banco): não traduzir.
 export enum TipoAposta {
@@ -205,4 +206,52 @@ export class TransacaoAposta {
 
 function tipoExigeReferencia(tipo: TipoAposta): boolean {
   return tipo === TipoAposta.Reembolso || tipo === TipoAposta.Estorno;
+}
+
+/**
+ * Determina o efeito financeiro de uma transação no ledger.
+ *
+ * null significa que a operação não movimenta o saldo.
+ * Para REFUND e ROLLBACK, valida também o tipo da referência.
+ */
+export function ledgerDirectionFor(
+  tipo: TipoAposta,
+  tipoReferencia?: TipoAposta,
+): DirecaoLancamento | null {
+  switch (tipo) {
+    case TipoAposta.Abertura:
+    case TipoAposta.Ganho:
+      return 'CREDIT';
+
+    case TipoAposta.Aposta:
+      return 'DEBIT';
+
+    case TipoAposta.Perda:
+      return null;
+
+    case TipoAposta.Reembolso:
+      if (tipoReferencia !== TipoAposta.Aposta) {
+        throw new ErroDeDominio(
+          'INVALID_REFERENCE_KIND',
+          'REFUND só pode referenciar uma transação BET',
+        );
+      }
+      return 'CREDIT';
+
+    case TipoAposta.Estorno:
+      switch (tipoReferencia) {
+        case TipoAposta.Aposta:
+          return 'CREDIT';
+
+        case TipoAposta.Ganho:
+        case TipoAposta.Reembolso:
+          return 'DEBIT';
+
+        default:
+          throw new ErroDeDominio(
+            'INVALID_REFERENCE_KIND',
+            'ROLLBACK só pode referenciar BET, WIN ou REFUND',
+          );
+      }
+  }
 }

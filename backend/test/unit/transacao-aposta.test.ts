@@ -2,7 +2,9 @@ import { describe, expect, test } from 'bun:test';
 
 import { Dinheiro } from '../../src/domain/dinheiro.js';
 import { ErroDeDominio } from '../../src/domain/erro-dominio.js';
-import { TipoAposta, TransacaoAposta, StatusTransacao } from '../../src/domain/transacao-aposta.js';
+import { TipoAposta, TransacaoAposta, StatusTransacao, ledgerDirectionFor } from '../../src/domain/transacao-aposta.js';
+
+
 
 const brl = (amount: string) => Dinheiro.criar({ amount, currency: 'BRL' });
 
@@ -99,5 +101,67 @@ describe('consultas de domínio', () => {
     const transacao = TransacaoAposta.criar({ ...base, tipo: TipoAposta.Aposta });
     expect(transacao.correspondePayload('hash-1')).toBe(true);
     expect(transacao.correspondePayload('outro-hash')).toBe(false);
+  });
+});
+
+describe('ledgerDirectionFor', () => {
+  test('OPENING gera crédito', () => {
+    expect(ledgerDirectionFor(TipoAposta.Abertura)).toBe('CREDIT');
+  });
+
+  test('BET gera débito', () => {
+    expect(ledgerDirectionFor(TipoAposta.Aposta)).toBe('DEBIT');
+  });
+
+  test('WIN gera crédito', () => {
+    expect(ledgerDirectionFor(TipoAposta.Ganho)).toBe('CREDIT');
+  });
+
+  test('LOSS não gera lançamento', () => {
+    expect(ledgerDirectionFor(TipoAposta.Perda)).toBeNull();
+  });
+
+  test('REFUND de BET gera crédito', () => {
+    expect(
+      ledgerDirectionFor(TipoAposta.Reembolso, TipoAposta.Aposta),
+    ).toBe('CREDIT');
+  });
+
+  test('ROLLBACK de BET gera crédito', () => {
+    expect(
+      ledgerDirectionFor(TipoAposta.Estorno, TipoAposta.Aposta),
+    ).toBe('CREDIT');
+  });
+
+  test('ROLLBACK de WIN gera débito', () => {
+    expect(
+      ledgerDirectionFor(TipoAposta.Estorno, TipoAposta.Ganho),
+    ).toBe('DEBIT');
+  });
+
+  test('ROLLBACK de REFUND gera débito', () => {
+    expect(
+      ledgerDirectionFor(TipoAposta.Estorno, TipoAposta.Reembolso),
+    ).toBe('DEBIT');
+  });
+
+  test('REFUND sem referência BET é rejeitado', () => {
+    expect(
+      codigoDe(() => ledgerDirectionFor(TipoAposta.Reembolso)),
+    ).toBe('INVALID_REFERENCE_KIND');
+  });
+
+  test('ROLLBACK sem referência válida é rejeitado', () => {
+    expect(
+      codigoDe(() => ledgerDirectionFor(TipoAposta.Estorno)),
+    ).toBe('INVALID_REFERENCE_KIND');
+  });
+
+  test('ROLLBACK de LOSS é rejeitado', () => {
+    expect(
+      codigoDe(() =>
+        ledgerDirectionFor(TipoAposta.Estorno, TipoAposta.Perda),
+      ),
+    ).toBe('INVALID_REFERENCE_KIND');
   });
 });

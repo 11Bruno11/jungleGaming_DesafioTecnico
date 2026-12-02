@@ -1,125 +1,364 @@
-# Arquitetura
+# Arquitetura — Processador Distribuído de Apostas
 
-Documento de decisões do processador de apostas. Cada decisão tem o motivo e o custo, para que a escolha possa ser avaliada e questionada.
+Documento de decisões técnicas do processador distribuído de apostas. O objetivo é explicar como o sistema protege a consistência financeira diante de concorrência, duplicidade de mensagens, falhas de infraestrutura e reinicializações.
 
 ## 1. Visão geral
 
-Serviço NestJS que recebe transações de apostas por HTTP e por fila SQS. Cada transação altera o saldo da carteira e gera um lançamento imutável no razão, tudo numa única transação SQL. Eventos de integração saem por uma tabela de outbox, somente após o commit.
+O sistema recebe transações de apostas por HTTP e SQS. O processamento financeiro é centralizado no serviço de aplicação, compartilhado pelos dois canais.
 
-Componentes:
+Cada operação que altera o saldo é executada em uma transação SQL, mantendo carteira, transação, razão financeiro e evento de integração consistentes.
 
-- API HTTP (NestJS, Express)
-- Consumidor SQS (mesmo caso de uso da API, com inbox)
-- Publicador da outbox (múltiplos processos, com `SKIP LOCKED`)
-- Worker de transações pendentes por referência
-- PostgreSQL 16 como fonte da verdade
-- MiniStack como emulador local do SQS
+A publicação de eventos utiliza o padrão Outbox: o evento é persistido junto com a alteração financeira e publicado no SQS posteriormente.
+
+### Componentes
+
+- **API HTTP:** controllers NestJS para carteiras, transações, saúde e métricas.
+- **Serviço financeiro:** concentra os casos de uso e as regras de persistência.
+- **PostgreSQL 16:** fonte da verdade para saldos, transações, razão, Inbox e Outbox.
+- **Consumidor SQS:** recebe mensagens e utiliza o mesmo serviço financeiro da API.
+- **Inbox:** impede o reprocessamento de mensagens já confirmadas.
+- **Outbox:** registra eventos na mesma transação da operação financeira.
+- **Publicador da Outbox:** envia eventos ao SQS e controla reservas e tentativas.
+- **Worker de referências:** reprocessa transações que aguardam uma referência ainda inexistente.
+- **MiniStack:** emulador local do SQS.
 
 ## 2. Stack e decisões de ambiente
 
-- **Bun** como runtime, gerenciador de pacotes e test runner, exigido pelo desafio. Os testes usam `bun:test`.
-- **NestJS 12** para módulos, injeção de dependências e rotas.
-- **MikroORM 7** como ORM. Escolhido por Unit of Work, Identity Map e `transactional()` explícitos. O mapeamento das colunas `numeric` é lido como texto, para o valor nunca passar por `number`.
-- **MiniStack** no lugar do LocalStack, porque o LocalStack passou a exigir plano pago para os serviços centrais.
-- **Docker Compose** sobe Postgres e MiniStack com o mesmo comando em qualquer máquina.
+- **Bun 1.x:** runtime, gerenciador de pacotes e test runner.
+- **TypeScript:** desenvolvimento com tipagem estrita.
+- **NestJS 12:** módulos, injeção de dependências e endpoints HTTP.
+- **MikroORM 7:** acesso ao PostgreSQL, transações e migrações versionadas.
+- **PostgreSQL 16:** persistência relacional e controle transacional.
+- **MiniStack:** emulador local do Amazon SQS.
+- **Docker Compose:** inicialização do PostgreSQL e MiniStack.
+- **decimal.js:** operações monetárias com precisão decimal.
+- **Prometheus:** exposição de métricas da aplicação.
 
-## 3. Dinheiro
+O Compose inicia somente PostgreSQL e MiniStack. A aplicação NestJS é executada separadamente pelo Bun.
 
-- Valor transportado como **texto decimal** (`"25.00"`), nunca como `number`.
-- Biblioteca `decimal.js` com precisão de 40 dígitos, suficiente para qualquer operação entre valores de `numeric(19,2)`.
-- A entrada aceita apenas valores sem sinal, com até 2 casas e até 17 dígitos inteiros. Notação científica, `NaN`, `Infinity` e vírgula decimal são rejeitados.
-- Resultados negativos internos (por exemplo, uma subtração que cai abaixo de zero) são permitidos na classe, porque a regra de saldo fica na carteira. Só a entrada de contratos rejeita negativo.
-- Zero é normalizado: nunca existe `-0.00`.
-- No banco, o valor é `numeric(19,2)`. Não há `float` nem `double`.
+## 3. Dinheiro e precisão financeira
 
-## 4. Carteira e razão
+Valores monetários são transportados como texto decimal, por exemplo, `"25.00"`.
 
-- Uma carteira por jogador e moeda. Garantido por `UNIQUE (player_id, currency)`.
-- A carteira **não acessa o banco**. O método `debitar` ou `creditar` devolve o lançamento, e a camada de persistência grava saldo, razão e transação juntos.
-- `versao` começa em 1 e só incrementa quando o saldo muda.
-- O lançamento só existe se `saldo anterior ± valor = saldo posterior`. A conferência é feita na classe e também pela constraint `ledger_arithmetic` no banco.
-- O razão (`wallet_ledger_entries`) é imutável: uma trigger bloqueia `UPDATE` e `DELETE`.
+Decisões:
 
-## 5. Máquina de estados da transação
+- Não utilizar `number`, `float` ou `double` para cálculos financeiros.
+- Utilizar `decimal.js` para operações aritméticas.
+- Persistir valores em colunas `numeric(19,2)`.
+- Aceitar somente valores não negativos na entrada dos contratos.
+- Rejeitar notação científica, valores vazios, `NaN`, `Infinity`, vírgula decimal e mais de duas casas decimais.
+- Normalizar valores para duas casas decimais.
+- Não permitir que uma operação financeira gere saldo negativo.
 
-Estados: `PENDING`, `PENDING_REFERENCE`, `PROCESSED`, `REJECTED` e `FAILED`.
+A classe de dinheiro permite resultados intermediários negativos quando necessários à aritmética. A regra de saldo não negativo é protegida pela carteira, pelo serviço financeiro e por constraints no banco.
 
-| De | Para |
+## 4. Carteira e razão financeiro
+
+Uma carteira pertence a um jogador e a uma moeda.
+
+A constraint `UNIQUE (player_id, currency)` impede a criação de carteiras duplicadas para a mesma combinação.
+
+A carteira mantém:
+
+- Identificador do jogador.
+- Moeda.
+- Saldo atual.
+- Versão para controle de alterações.
+
+A versão começa em 1 e é incrementada quando o saldo muda.
+
+### Razão imutável
+
+Toda alteração de saldo gera um lançamento no razão (`wallet_ledger_entries`).
+
+Cada lançamento registra, entre outros dados:
+
+- Carteira.
+- Transação relacionada.
+- Direção: crédito ou débito.
+- Valor.
+- Saldo anterior.
+- Saldo posterior.
+
+A consistência aritmética é garantida pela regra:
+
+`saldo anterior + crédito - débito = saldo posterior`
+
+O banco possui constraint para verificar a aritmética e trigger que impede `UPDATE` e `DELETE` dos lançamentos.
+
+O saldo da carteira pode ser reconciliado com o histórico do razão. Divergências são registradas para observabilidade; a reconciliação não corrige o saldo silenciosamente.
+
+## 5. Máquina de estados das transações
+
+Estados utilizados:
+
+- `PENDING`
+- `PENDING_REFERENCE`
+- `PROCESSED`
+- `REJECTED`
+- `FAILED`
+
+Os estados `PROCESSED`, `REJECTED` e `FAILED` são terminais.
+
+Transições permitidas:
+
+| Estado atual | Próximos estados permitidos |
 |---|---|
 | `PENDING` | `PROCESSED`, `REJECTED`, `PENDING_REFERENCE`, `FAILED` |
 | `PENDING_REFERENCE` | `PROCESSED`, `REJECTED`, `FAILED` |
-| `PROCESSED`, `REJECTED`, `FAILED` | nenhuma (estados finais) |
+| `PROCESSED` | Nenhum |
+| `REJECTED` | Nenhum |
+| `FAILED` | Nenhum |
 
-Qualquer transição fora dessa tabela lança `INVALID_STATE_TRANSITION`. No banco, uma trigger impede a alteração de transações finais.
+Transições inválidas geram erro de domínio. O banco também impede alterações de transações que já chegaram a um estado terminal.
 
-## 6. Garantias no schema
+`OPENING` é uma operação interna utilizada na criação de carteira, não um tipo de transação recebido pela API de apostas.
 
-Estas regras estão no banco, não só no código:
+## 6. Garantias no schema PostgreSQL
 
-- `UNIQUE (player_id, currency)` na carteira
-- `CHECK (balance >= 0)` na carteira
-- `UNIQUE (idempotency_key)` e `UNIQUE (provider_id, external_transaction_id)`
-- `CHECK` que exige referência em `REFUND` e `ROLLBACK`
-- `CHECK` de status e tipo, com a lista exata de valores do contrato
-- Índice único parcial: uma reversão por transação processada
-- Trigger que bloqueia alteração de transação finalizada
-- Trigger que bloqueia `UPDATE` e `DELETE` no razão
-- `CHECK` da aritmética do lançamento
-- Chave primária `(consumer_name, message_id)` na inbox
+As regras críticas não dependem exclusivamente do código da aplicação.
 
-Os testes de integração tentam violar cada uma delas e esperam erro do Postgres.
+O schema possui garantias como:
 
-## 7. Interpretações adotadas
+- Unicidade de carteira por jogador e moeda.
+- Saldo da carteira não negativo.
+- Unicidade da chave de idempotência.
+- Unicidade de `(provider_id, external_transaction_id)`.
+- Obrigatoriedade de referência para `REFUND` e `ROLLBACK`.
+- Validação de status e tipo da transação.
+- Índice único parcial para impedir mais de um lançamento por transação e carteira, conforme a regra definida no schema.
+- Índice único parcial para impedir repetição de uma reversão do mesmo tipo sobre a mesma referência.
+- Proteção contra alteração de transações finalizadas.
+- Proteção contra alteração e exclusão de lançamentos do razão.
+- Constraint de consistência aritmética dos lançamentos.
+- Chave primária composta por `(consumer_name, message_id)` na Inbox.
 
-Pontos em que o README deixa margem:
+As constraints e triggers são verificadas por testes de integração contra PostgreSQL.
 
-- **Uma reversão por transação.** A regra 4 pode ser lida como "um REFUND e um ROLLBACK por aposta", o que creditaria duas vezes. Adotamos uma única reversão por referência, garantida pelo índice parcial no banco. Implementado no schema; a lógica do caso de uso ainda será escrita no Dia 2.
-- **OPENING é interno.** Não entra pela fábrica de `TransacaoAposta`. Implementado no domínio.
-- **Carteira inexistente retorna 404 sem persistir nada.** Planejado para a API. Ainda não implementado.
-- **Referência ausente vira PENDING_REFERENCE.** O estado existe no domínio e no banco. O worker que reprocessa ainda não existe.
+## 7. Interpretações adotadas para as regras do desafio
 
-## 8. Idempotência e concorrência (a implementar)
+### 7.1 Reversões
 
-Planejado para o Dia 2:
+A regra do desafio estabelece que uma referência não pode ser revertida duas vezes pelo mesmo tipo de operação.
 
-- Idempotência persistente: `INSERT ... ON CONFLICT`, comparando o hash do payload. Mesma chave com payload igual é replay; com payload diferente, conflito (409).
-- Hash SHA-256 do JSON canônico, com chaves ordenadas, dos campos de negócio.
-- Lock por carteira com `SELECT ... FOR UPDATE`. Nunca um lock global.
-- Ordem fixa de travamento (inbox, carteira, transação) para evitar deadlock.
-- Replay devolve o saldo observado no momento original, guardado em `observed_balance`.
-- Rejeição de negócio é **persistida**, não lança exceção que desfaz a transação.
+A interpretação implementada é:
 
-## 9. Mensageria (a implementar)
+- Uma referência pode receber um `REFUND`.
+- Uma referência pode receber um `ROLLBACK`.
+- Não pode receber dois `REFUND` nem dois `ROLLBACK`.
 
-- Inbox por `(consumidor, messageId)`: a mensagem é processada uma vez, mesmo entregue duas vezes.
-- Ack da mensagem SQS só depois do commit.
-- Erro de negócio: ack. Erro transitório: nova tentativa com backoff. Erro permanente ou excesso de tentativas: DLQ.
-- Outbox com `FOR UPDATE SKIP LOCKED`, para vários publicadores sem duplicar trabalho.
-- Duplicata na publicação é aceita: o evento tem `eventId`, e o consumidor deduplica.
+Portanto, o controle de unicidade utiliza a combinação `(reference_transaction_id, kind)`.
 
-## 10. Testes
+Essa interpretação permite um `REFUND` e um `ROLLBACK` para a mesma referência, pois são tipos distintos. Não foi adotada uma restrição de apenas uma reversão total por referência.
 
-- **Unitários** (`bun run test:unit`): regras de dinheiro, carteira, lançamento e máquina de estados. Sem banco e sem mock de infraestrutura.
-- **Integração** (`bun run test:integration`): constraints do Postgres e envio e recebimento no SQS real (MiniStack). Nenhum mock de banco ou de fila, como exige o desafio.
+Os testes de integração verificam tanto a permissão de tipos distintos quanto a rejeição de repetição do mesmo tipo.
 
-## 11. Limitações conhecidas
+### 7.2 Operação OPENING
 
-- Os testes de integração usam o banco de desenvolvimento e apagam as tabelas antes de cada teste. Planejado: banco separado para testes.
-- Autenticação não implementada, conforme a priorização do desafio (peso zero). O AuthGuard está registrado globalmente via APP_GUARD, mas retorna true temporariamente e não valida tokens nem protege rotas. A interface ProvedorIdentidadePort define o ponto de extensão para integrar futuramente um provedor de identidade externo, por exemplo, com validação de JWT via JWKS. Nesta entrega, todos os endpoints permanecem acessíveis sem autenticação.
-- Sem teste de carga ainda.
+A operação `OPENING` é interna à criação da carteira. Ela registra o crédito inicial no razão e não é recebida como uma aposta externa.
 
+### 7.3 Carteira inexistente
 
-## 12. Persistência da infraestrutura local
+A consulta de carteira inexistente retorna o erro HTTP correspondente a recurso não encontrado, sem criar registros implicitamente.
 
-O ambiente local utiliza Docker Compose para executar PostgreSQL 16 e MiniStack.
+### 7.4 Referência ausente
 
-- PostgreSQL utiliza o volume nomeado `postgres_data`, montado em `/var/lib/postgresql/data`.
-- MiniStack utiliza o volume nomeado `ministack_state`, montado em `/tmp/ministack-state`.
-- A persistência do MiniStack é habilitada por `PERSIST_STATE=1`, com o diretório definido por `STATE_DIR=/tmp/ministack-state`.
-- O serviço MiniStack utiliza `restart: unless-stopped`.
+Quando uma transação depende de uma referência que ainda não existe, ela pode ser persistida como `PENDING_REFERENCE`.
 
-**Validação realizada:** as três filas (`wager-transactions.fifo`, `wager-transactions-dlq.fifo` e `wager-events.fifo`) foram criadas, o MiniStack foi parado normalmente e iniciado novamente. As três filas foram restauradas sem executar novamente o script de criação.
+Um worker consulta periodicamente as transações pendentes e tenta processá-las novamente. O mecanismo possui controle de tentativas e prazo de expiração. Quando os limites são excedidos, a transação é finalizada como rejeitada, com código de falha.
+
+## 8. Idempotência e concorrência
+
+### 8.1 Idempotência persistente
+
+A idempotência é controlada no PostgreSQL, não em memória.
+
+A requisição de processamento utiliza uma chave de idempotência obrigatória e um hash do conteúdo de negócio.
+
+Comportamento:
+
+- Mesma chave e mesmo payload: replay da resposta original.
+- Mesma chave e payload diferente: conflito.
+- A resposta original preserva o saldo observado no momento do processamento, utilizando o campo persistido `observed_balance`.
+
+O hash é calculado sobre a representação canônica do payload, evitando diferenças causadas apenas pela ordem das propriedades JSON.
+
+### 8.2 Controle de concorrência
+
+O processamento bloqueia a carteira envolvida com `SELECT ... FOR UPDATE`.
+
+Isso serializa operações concorrentes sobre a mesma carteira, sem bloquear globalmente as demais carteiras.
+
+Exemplo:
+
+- Saldo inicial: R$ 100,00.
+- Duas apostas simultâneas de R$ 80,00.
+- Resultado esperado: uma aposta processada, uma rejeitada e saldo final de R$ 20,00.
+
+O teste de integração valida esse cenário.
+
+Também são testadas várias requisições concorrentes com a mesma chave de idempotência, garantindo que o débito não seja duplicado.
+
+## 9. Regras de processamento financeiro
+
+| Tipo | Efeito |
+|---|---|
+| `BET` | Debita o valor se houver saldo suficiente |
+| `WIN` | Credita o valor |
+| `LOSS` | Finaliza sem alterar saldo ou gerar lançamento financeiro |
+| `REFUND` | Credita o valor da aposta de referência, respeitando as regras de reversão |
+| `ROLLBACK` | Reverte o efeito da transação de referência, respeitando as regras de reversão |
+
+As operações de reversão exigem referência válida, compatibilidade de jogador, provedor, carteira, moeda e rodada, além de valor correspondente ao da transação original.
+
+Reversões que provocariam saldo negativo são rejeitadas.
+
+Rejeições de negócio são persistidas como resultado da transação, em vez de serem tratadas como falhas transitórias que desfazem todo o processamento.
+
+## 10. Inbox, Outbox e SQS
+
+### 10.1 Inbox
+
+A Inbox utiliza a chave composta `(consumer_name, message_id)`.
+
+O registro da mensagem e o processamento financeiro são feitos atomicamente. Assim, uma mensagem entregue novamente não provoca um segundo efeito financeiro.
+
+A mensagem SQS só é confirmada após o commit do processamento.
+
+### 10.2 Outbox
+
+Os eventos de integração são registrados na mesma transação SQL que altera o estado financeiro.
+
+Isso evita publicar eventos antes do commit ou perder eventos de operações confirmadas.
+
+O publicador:
+
+1. Reserva registros pendentes utilizando `FOR UPDATE SKIP LOCKED`.
+2. Incrementa o número de tentativas.
+3. Publica no SQS.
+4. Marca o registro como publicado somente após o envio bem-sucedido.
+5. Registra falhas e agenda nova tentativa com backoff.
+
+A reserva permite múltiplos publicadores sem processar simultaneamente o mesmo registro reservado.
+
+### 10.3 Entrega pelo menos uma vez
+
+Existe uma janela em que o SQS pode aceitar a mensagem, mas o processo falhar antes de marcar a Outbox como publicada.
+
+Nesse caso, o evento poderá ser enviado novamente.
+
+Essa duplicidade é compatível com a estratégia de entrega pelo menos uma vez. Os consumidores devem deduplicar eventos utilizando identificadores persistentes.
+
+As filas de transações utilizam FIFO, com agrupamento por agregado e identificador de deduplicação do evento. A correção financeira não depende exclusivamente da ordenação ou da deduplicação nativa do SQS.
+
+### 10.4 Retentativas e DLQ
+
+A fila principal `wager-transactions.fifo` possui política de redirecionamento para `wager-transactions-dlq.fifo`, configurada com limite de cinco recebimentos.
+
+Erros de processamento não confirmados permitem nova entrega. A política de redrive do SQS encaminha mensagens que excedem o limite configurado para a DLQ.
+
+A fila `wager-events.fifo` é o destino dos eventos publicados pela Outbox.
+
+### 10.5 Encerramento gracioso
+
+O consumidor e o publicador impedem o início de novos ciclos durante o encerramento e aguardam a execução em andamento antes de destruir seus clientes SQS.
+
+No publicador da Outbox, esse comportamento é coberto por testes unitários específicos.
+
+## 11. API e observabilidade
+
+A API disponibiliza operações para:
+
+- Criar e consultar carteiras.
+- Consultar lançamentos do razão com paginação por cursor.
+- Processar transações de apostas.
+- Consultar transações por identificador interno ou externo.
+- Reconciliar saldo e razão.
+- Verificar disponibilidade e prontidão.
+- Expor métricas Prometheus.
+
+A prontidão verifica a conectividade com PostgreSQL e SQS.
+
+A aplicação expõe métricas relacionadas ao processamento financeiro, idempotência, tentativas, publicação da Outbox e tempo de processamento.
+
+A reconciliação registra divergências entre o saldo persistido e o saldo reconstruído pelo razão, sem realizar reparos silenciosos.
+
+## 12. Estratégia de testes
+
+### Testes unitários
+
+Comando:
+
+`bun run test:unit`
+
+Validam regras de domínio, dinheiro, carteira, estados, eventos, métricas e comportamento isolado do publicador.
+
+### Testes de integração
+
+Comandos individuais:
+
+- `bun test test/integration/constraints.test.ts`
+- `bun test test/integration/outbox.test.ts`
+- `bun test test/integration/servico-financeiro.test.ts`
+- `bun test test/integration/sqs.test.ts`
+
+Utilizam PostgreSQL e MiniStack reais no ambiente local, sem substituir o banco por mocks nos testes de integração financeira.
+
+O banco de testes é separado (`app_test`). Os testes que limpam tabelas compartilhadas devem ser executados sequencialmente, não em paralelo.
+
+Os cenários cobertos incluem:
+
+- Constraints e triggers do banco.
+- Criação de carteira e lançamento inicial.
+- Débitos, créditos e rejeições.
+- Idempotência e conflito de payload.
+- Concorrência sobre a mesma carteira.
+- Concorrência com a mesma chave de idempotência.
+- Consulta e paginação do razão.
+- Reconciliação.
+- REFUND e ROLLBACK.
+- Referências pendentes e reprocessamento.
+- Inbox, atomicidade e redelivery.
+- Reserva e publicação da Outbox.
+- Envio e recebimento de mensagens SQS.
+
+### Testes E2E
+
+Comando:
+
+`bun run test:e2e`
+
+Validam a inicialização HTTP e os endpoints de raiz, saúde e métricas. Os testes de saúde utilizam dependências simuladas para isolar os controllers.
+
+### Compilação e lint
+
+Comandos:
+
+- `bun run build`
+- `bun run lint`
+
+O lint atualmente apresenta avisos `typescript(await-thenable)` em expectativas assíncronas de testes de integração, sem erros de lint.
+
+## 13. Limitações conhecidas
+
+- **Autenticação:** não implementada, conforme priorização do desafio. O `AuthGuard` está registrado globalmente, mas retorna `true` temporariamente e não valida tokens. A interface `ProvedorIdentidadePort` define um ponto de extensão para futura integração com provedor externo. Nesta entrega, os endpoints permanecem acessíveis sem autenticação.
+- **Teste de carga:** ainda não realizado.
+- **Teste manual HTTP financeiro:** ainda pendente. Os testes automatizados não substituem a validação manual dos fluxos completos pela API.
+- **Limpeza do teste SQS:** a limpeza de recursos do teste isolado de SQS ainda pode ser aprimorada.
+- **Lint:** existem avisos de `await-thenable` em expectativas de testes de integração.
+- **Infraestrutura:** o Docker Compose inicia PostgreSQL e MiniStack; a aplicação é iniciada separadamente pelo Bun. Não há serviço de aplicação ou Dockerfile configurado no Compose.
+
+## 14. Persistência da infraestrutura local
+
+O Docker Compose utiliza volumes nomeados:
+
+- `postgres_data`, montado em `/var/lib/postgresql/data`.
+- `ministack_state`, montado em `/tmp/ministack-state`.
+
+A persistência do MiniStack é habilitada com `PERSIST_STATE=1` e `STATE_DIR=/tmp/ministack-state`. O serviço possui política de reinicialização `unless-stopped`.
+
+**Validação realizada:** as três filas (`wager-transactions.fifo`, `wager-transactions-dlq.fifo` e `wager-events.fifo`) foram criadas. O MiniStack foi parado normalmente e iniciado novamente, e as filas foram restauradas sem executar novamente o script de criação.
 
 O endpoint `/health/ready` retornou HTTP 200 após a recuperação, com PostgreSQL e SQS saudáveis.
 
-**Limitação:** ainda não foram validados cenários de encerramento abrupto, falha de energia ou corrupção dos arquivos de estado.
+**Limitação:** não foram validados cenários de encerramento abrupto, falha de energia ou corrupção dos arquivos de estado.

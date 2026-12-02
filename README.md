@@ -1,93 +1,216 @@
 # Processador Distribuído de Apostas
 
-Backend em NestJS para processar transações de apostas com saldo, razão imutável, idempotência e mensageria por SQS. As decisões de projeto estão em [ARCHITECTURE.md](ARCHITECTURE.md).
+Backend em NestJS para processamento distribuído de transações de apostas, com controle financeiro transacional, razão imutável, idempotência persistente e mensageria SQS.
+
+O projeto foi desenvolvido como solução para o desafio técnico **Distributed Wagering Processor**.
+
+As decisões de arquitetura, garantias de consistência e limitações conhecidas estão documentadas em [ARCHITECTURE.md](ARCHITECTURE.md).
+
+## Tecnologias
+
+- **Bun 1.x** — runtime, gerenciamento de dependências e testes.
+- **TypeScript** — tipagem estrita.
+- **NestJS 12** — estrutura da aplicação e API HTTP.
+- **PostgreSQL 16** — persistência transacional e fonte da verdade.
+- **MikroORM 7** — acesso ao banco e migrações.
+- **MiniStack** — emulador local do Amazon SQS.
+- **Docker Compose** — inicialização da infraestrutura local.
+- **decimal.js** — operações financeiras com precisão decimal.
 
 ## Pré-requisitos
 
-- Windows 10/11 ou Linux/macOS
-- [Docker Desktop](https://www.docker.com/products/docker-desktop/) em execução
-- [Bun](https://bun.sh) 1.x
-- Git
+- Windows 10/11, Linux ou macOS.
+- Docker Desktop em execução.
+- Bun 1.x.
+- Git.
 
-## Como rodar
+## Como executar
+
+Os comandos abaixo consideram o PowerShell no Windows.
+
+### 1. Iniciar a infraestrutura
 
 Na raiz do repositório:
 
-```bash
-# 1. Sobe PostgreSQL 16 e MiniStack (SQS local)
+```powershell
 docker compose up -d
+```
 
-# 2. Entra no backend e instala as dependências
-cd backend
+O Compose inicia:
+
+- PostgreSQL 16 na porta `5432`.
+- MiniStack na porta `4566`.
+
+A aplicação NestJS é executada separadamente, dentro de `backend`.
+
+### 2. Instalar as dependências
+
+```powershell
+Set-Location .\backend
 bun install
+```
 
-# 3. Cria o arquivo de variáveis (só se ainda não existir)
-cp .env.example .env
+### 3. Configurar as variáveis de ambiente
 
-# 4. Aplica as migrations
+Crie o arquivo `.env` somente se ele ainda não existir:
+
+```powershell
+if (-not (Test-Path .env)) {
+    Copy-Item .env.example .env
+}
+```
+
+Confira as configurações antes de iniciar a aplicação.
+
+### 4. Aplicar as migrações
+
+```powershell
 bunx mikro-orm migration:up --config ./src/mikro-orm.config.ts
+```
 
-# 5. Cria as filas SQS (FIFO e DLQ)
+### 5. Criar as filas SQS
+
+```powershell
 bun src/infrastructure/messaging/create-queues.ts
+```
 
-# 6. Sobe a aplicação
+São criadas as filas:
+
+- `wager-transactions.fifo`
+- `wager-transactions-dlq.fifo`
+- `wager-events.fifo`
+
+A fila principal possui política de redirecionamento para a DLQ após o limite configurado de tentativas.
+
+### 6. Iniciar a aplicação
+
+```powershell
 bun run start:dev
 ```
 
-No Windows (PowerShell), troque `cp` por `Copy-Item`.
+A API ficará disponível em:
 
-A aplicação sobe em `http://localhost:3000`.
+`http://localhost:3000`
+
+## Endpoints disponíveis
+
+| Método | Endpoint | Finalidade |
+|---|---|---|
+| POST | `/wallets` | Criar carteira |
+| GET | `/wallets/:walletId` | Consultar carteira |
+| GET | `/wallets/:walletId/ledger` | Consultar lançamentos do razão |
+| POST | `/wallets/:walletId/reconciliation` | Reconciliar saldo e razão |
+| POST | `/wagering/transactions` | Processar transação de aposta |
+| GET | `/wagering/transactions/:transactionId` | Consultar transação pelo identificador interno |
+| GET | `/providers/:providerId/wagering/transactions/:externalTransactionId` | Consultar transação pelo identificador externo |
+| GET | `/health/live` | Verificar disponibilidade do processo |
+| GET | `/health/ready` | Verificar prontidão do serviço |
+| GET | `/metrics` | Consultar métricas Prometheus |
+
+A criação e o processamento de transações seguem as validações e regras de negócio descritas em [ARCHITECTURE.md](ARCHITECTURE.md).
 
 ## Testes
 
-Dentro de `backend/`:
+Execute os comandos dentro de `backend`.
 
-```bash
-bun run test:unit          # regras de domínio, sem banco nem fila
-bun run test:integration   # Postgres e SQS reais, sem mocks
+### Testes unitários
+
+```powershell
+bun run test:unit
 ```
 
-Os testes de integração precisam dos containers do passo 1 em execução e das filas do passo 5.
+Testam regras de domínio, dinheiro, carteira, estados, eventos, métricas e componentes isolados.
 
-## Verificação rápida
+### Testes E2E
 
-```bash
-curl http://localhost:3000/database/health
+```powershell
+bun run test:e2e
 ```
 
-Deve retornar `"status": "ok"` e os dados do banco.
+Validam a inicialização HTTP e os endpoints de raiz, saúde e métricas.
 
-## Estrutura
+### Testes de integração
 
-```
-backend/
-  src/
-    domain/                 regras de negócio puras (Dinheiro, Carteira, LancamentoRazao, TransacaoAposta)
-    infrastructure/         mensageria (SQS)
-    migrations/             schema versionado e reversível
-    database/               verificação de conexão
-  test/
-    unit/                   testes de domínio
-    integration/            testes de banco e fila reais
+Os testes de integração utilizam PostgreSQL e MiniStack. É necessário iniciar a infraestrutura e configurar `DATABASE_URL_TEST` no `.env`.
+
+O banco de testes utilizado é `app_test`. Caso ainda não exista, crie-o a partir da raiz do repositório:
+
+```powershell
+docker compose exec postgres createdb -U app app_test
 ```
 
-## Estado atual
+Execute os arquivos de integração **um por vez**, aguardando cada execução terminar antes de iniciar a próxima. Alguns testes limpam tabelas compartilhadas do banco de testes.
 
-Pronto:
-- Dinheiro sem `number`, com validação de entrada e aritmética exata
-- Carteira com débito e crédito, versão e lançamento no razão
-- Máquina de estados da transação
-- Schema com constraints, unicidade, não-negatividade e razão imutável (testados contra o Postgres)
-- Filas SQS FIFO e DLQ, com teste de envio e recebimento
+```powershell
+bun test .\test\integration\constraints.test.ts
+bun test .\test\integration\outbox.test.ts
+bun test .\test\integration\servico-financeiro.test.ts
+bun test .\test\integration\sqs.test.ts
+```
 
-Pendente:
-- Caso de uso com lock por carteira e idempotência persistente
-- Endpoints de transações e de carteira
-- Consumidor SQS com inbox e DLQ
-- Publicador da outbox
-- Health `live` e `ready`
-- Dockerfile e serviço da aplicação no `docker-compose.yml`
+Os testes validam constraints do PostgreSQL, atomicidade financeira, idempotência, concorrência, reversões, Inbox, Outbox, recuperação de referências e integração com SQS.
 
-## Decisões
+**Importante:** os testes de integração verificam o nome do banco de dados antes de executar operações de limpeza. Não configure `DATABASE_URL_TEST` para apontar para o banco de desenvolvimento.
 
-Consulte [ARCHITECTURE.md](ARCHITECTURE.md) para o motivo de cada escolha, inclusive as interpretações adotadas nas regras ambíguas.
+## Qualidade e compilação
+
+```powershell
+bun run lint
+bun run build
+```
+
+O lint pode apresentar avisos `typescript(await-thenable)` em expectativas assíncronas dos testes de integração. Esses avisos não representam erros de compilação e devem ser distinguidos de falhas reais.
+
+## Funcionalidades implementadas
+
+- Valores monetários representados como texto decimal, sem uso de ponto flutuante para operações financeiras.
+- Carteiras por jogador e moeda, com controle de saldo e versão.
+- Razão financeiro imutável, com lançamentos de crédito e débito.
+- Máquina de estados das transações.
+- Idempotência persistente por chave e validação do conteúdo da requisição.
+- Controle de concorrência por carteira no PostgreSQL.
+- Processamento de BET, WIN, LOSS, REFUND e ROLLBACK.
+- Tratamento de referências ainda não disponíveis e reprocessamento automático.
+- Inbox para deduplicação persistente de mensagens.
+- Outbox transacional com reserva concorrente e publicação SQS.
+- Consumidor SQS com confirmação após processamento.
+- DLQ configurada para mensagens que excedem o limite de tentativas.
+- Endpoints de saúde e métricas Prometheus.
+- Reconciliação entre saldo da carteira e lançamentos do razão.
+- Encerramento gracioso dos serviços de consumo e publicação.
+
+## Estrutura do projeto
+
+```text
+projeto_JungleGaming/
+├── backend/
+│   ├── src/
+│   │   ├── application/       # Casos de uso financeiros
+│   │   ├── domain/            # Entidades, regras e eventos de domínio
+│   │   ├── infrastructure/    # Banco, SQS, métricas e saúde
+│   │   ├── interfaces/        # Controllers e interfaces HTTP
+│   │   └── migrations/        # Migrações versionadas
+│   └── test/
+│       ├── unit/
+│       ├── integration/
+│       └── app.e2e.test.ts
+├── infrastructure/
+├── docker-compose.yml
+├── README.md
+└── ARCHITECTURE.md
+```
+
+## Estado e validações pendentes
+
+A implementação possui testes unitários, de integração e E2E automatizados. A compilação e o lint também foram executados.
+
+Antes da entrega, ainda devem ser concluídos:
+
+- Teste manual HTTP dos fluxos financeiros, incluindo criação de carteira, aposta, repetição idempotente, conferência do saldo e consulta da transação.
+- Revisão final dos requisitos do desafio.
+- Revisão dos avisos do lint e de pequenos pontos de limpeza dos testes.
+- Revisão final das instruções de execução e configuração.
+
+## Decisões de arquitetura
+
+Consulte [ARCHITECTURE.md](ARCHITECTURE.md) para entender as decisões de consistência financeira, concorrência, idempotência, reversões, Inbox, Outbox e recuperação de falhas.

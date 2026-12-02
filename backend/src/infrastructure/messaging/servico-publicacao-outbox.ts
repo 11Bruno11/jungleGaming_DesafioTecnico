@@ -1,0 +1,102 @@
+import {
+  Injectable,
+  Logger,
+  OnModuleDestroy,
+} from '@nestjs/common';
+import { Interval } from '@nestjs/schedule';
+import { MikroORM } from '@mikro-orm/postgresql';
+
+import { criarClienteSqs } from './cliente-sqs.js';
+import {
+  criarPublicadorOutbox,
+  type PublicadorOutbox,
+} from './outbox-publisher.js';
+import {
+  RepositorioOutbox,
+  type ExecutorSqlOutbox,
+} from './outbox-repository.js';
+
+const INTERVALO_PUBLICACAO_MS = 5000;
+
+@Injectable()
+export class ServicoPublicacaoOutbox implements OnModuleDestroy {
+  private readonly logger = new Logger(ServicoPublicacaoOutbox.name);
+  private readonly clienteSqs = criarClienteSqs();
+  private readonly repositorio = new RepositorioOutbox();
+
+  private publicador: PublicadorOutbox | null = null;
+  private executando = false;
+
+  private readonly executor: ExecutorSqlOutbox = {
+    unsafe: async <T = Record<string, unknown>>(
+      consulta: string,
+      parametros?: unknown[],
+    ): Promise<T[]> => {
+      const resultado = await this.orm.em
+        .getConnection()
+        .execute<T>(consulta, parametros, 'all');
+
+      if (Array.isArray(resultado)) {
+        return resultado as T[];
+      }
+
+      const linhas = (resultado as { rows?: T[] } | null)?.rows;
+
+      if (Array.isArray(linhas)) {
+        return linhas;
+      }
+
+      throw new Error('O banco retornou um resultado SQL inválido.');
+    },
+  };
+
+  constructor(private readonly orm: MikroORM) {}
+
+  @Interval(INTERVALO_PUBLICACAO_MS)
+  async publicarEventosPendentes(): Promise<void> {
+    if (this.executando) {
+      return;
+    }
+
+    this.executando = true;
+
+    try {
+      if (!this.publicador) {
+        this.publicador = await criarPublicadorOutbox(
+          this.repositorio,
+          this.clienteSqs,
+        );
+
+        this.logger.log('Publicador da Outbox inicializado.');
+      }
+
+      const resultado = await this.publicador.publicarPendentes(
+        this.executor,
+      );
+
+      if (resultado.reservados > 0) {
+        this.logger.log(
+          `Outbox: ${resultado.publicados} publicados, ` +
+          `${resultado.falhas} falhas, ` +
+          `${resultado.reservados} reservados.`,
+        );
+      }
+    } catch (erro) {
+      this.publicador = null;
+
+      const detalhe =
+        erro instanceof Error ? erro.stack ?? erro.message : String(erro);
+
+      this.logger.error(
+        'Falha ao publicar eventos pendentes da Outbox.',
+        detalhe,
+      );
+    } finally {
+      this.executando = false;
+    }
+  }
+
+  onModuleDestroy(): void {
+    this.clienteSqs.destroy();
+  }
+}

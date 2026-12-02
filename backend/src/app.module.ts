@@ -1,4 +1,5 @@
 import { Module } from '@nestjs/common';
+import { APP_GUARD } from '@nestjs/core';
 import { ConfigModule, ConfigService } from '@nestjs/config';
 import { MikroOrmModule } from '@mikro-orm/nestjs';
 import { PostgreSqlDriver } from '@mikro-orm/postgresql';
@@ -6,6 +7,7 @@ import { PostgreSqlDriver } from '@mikro-orm/postgresql';
 import { AppController } from './app.controller.js';
 import { AppService } from './app.service.js';
 import { SaudeController } from './interfaces/saude/saude.controller.js';
+import { AuthGuard } from './interfaces/auth/auth.guard.js';
 import { VerificadorSaudeService } from './infrastructure/saude/verificador-saude.service.js';
 
 @Module({
@@ -32,6 +34,13 @@ import { VerificadorSaudeService } from './infrastructure/saude/verificador-saud
     }),
   ],
   controllers: [AppController, SaudeController],
-  providers: [AppService, VerificadorSaudeService],
+  providers: [
+    AppService,
+    VerificadorSaudeService,
+    {
+      provide: APP_GUARD,
+      useClass: AuthGuard,
+    },
+  ],
 })
 export class AppModule {}

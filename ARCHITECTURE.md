@@ -71,12 +71,12 @@ Os testes de integração tentam violar cada uma delas e esperam erro do Postgre
 
 ## 7. Interpretações adotadas
 
-Pontos em que o README deixa margem. Cada um foi escolhido de forma consciente:
+Pontos em que o README deixa margem:
 
-- **Uma reversão por transação.** A regra 4 pode ser lida como "um `REFUND` e um `ROLLBACK` por aposta", o que creditaria duas vezes. Adotamos uma única reversão por referência, de qualquer tipo, garantida pelo índice parcial.
-- **`OPENING` é interno.** Não entra pela fábrica de `TransacaoAposta`, porque a abertura da carteira tem um caminho próprio.
-- **Carteira inexistente retorna 404 sem persistir nada.** A chave estrangeira impediria gravar a transação de qualquer forma.
-- **Referência ausente vira `PENDING_REFERENCE`**, não erro. Assim a ordem de chegada não importa.
+- **Uma reversão por transação.** A regra 4 pode ser lida como "um REFUND e um ROLLBACK por aposta", o que creditaria duas vezes. Adotamos uma única reversão por referência, garantida pelo índice parcial no banco. Implementado no schema; a lógica do caso de uso ainda será escrita no Dia 2.
+- **OPENING é interno.** Não entra pela fábrica de `TransacaoAposta`. Implementado no domínio.
+- **Carteira inexistente retorna 404 sem persistir nada.** Planejado para a API. Ainda não implementado.
+- **Referência ausente vira PENDING_REFERENCE.** O estado existe no domínio e no banco. O worker que reprocessa ainda não existe.
 
 ## 8. Idempotência e concorrência (a implementar)
 

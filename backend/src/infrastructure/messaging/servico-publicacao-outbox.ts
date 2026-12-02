@@ -1,8 +1,4 @@
-import {
-  Injectable,
-  Logger,
-  OnModuleDestroy,
-} from '@nestjs/common';
+import { Injectable, Logger, OnModuleDestroy } from '@nestjs/common';
 import { Interval } from '@nestjs/schedule';
 import { MikroORM } from '@mikro-orm/postgresql';
 
@@ -26,7 +22,8 @@ export class ServicoPublicacaoOutbox implements OnModuleDestroy {
   private readonly repositorio = new RepositorioOutbox();
 
   private publicador: PublicadorOutbox | null = null;
-  private executando = false;
+  private encerrando = false;
+  private execucaoEmAndamento: Promise<void> | null = null;
 
   private readonly executor: ExecutorSqlOutbox = {
     unsafe: async <T = Record<string, unknown>>(
@@ -34,8 +31,8 @@ export class ServicoPublicacaoOutbox implements OnModuleDestroy {
       parametros?: unknown[],
     ): Promise<T[]> => {
       const resultado: unknown = await this.orm.em
-          .getConnection()
-          .execute(consulta, parametros, 'all');
+        .getConnection()
+        .execute(consulta, parametros, 'all');
 
       if (Array.isArray(resultado)) {
         return resultado as T[];
@@ -58,12 +55,23 @@ export class ServicoPublicacaoOutbox implements OnModuleDestroy {
 
   @Interval(INTERVALO_PUBLICACAO_MS)
   async publicarEventosPendentes(): Promise<void> {
-    if (this.executando) {
+    if (this.encerrando || this.execucaoEmAndamento) {
       return;
     }
 
-    this.executando = true;
+    const execucao = this.executarPublicacao();
+    this.execucaoEmAndamento = execucao;
 
+    try {
+      await execucao;
+    } finally {
+      if (this.execucaoEmAndamento === execucao) {
+        this.execucaoEmAndamento = null;
+      }
+    }
+  }
+
+  private async executarPublicacao(): Promise<void> {
     try {
       if (!this.publicador) {
         this.publicador = await criarPublicadorOutbox(
@@ -74,9 +82,7 @@ export class ServicoPublicacaoOutbox implements OnModuleDestroy {
         this.logger.log('Publicador da Outbox inicializado.');
       }
 
-      const resultado = await this.publicador.publicarPendentes(
-        this.executor,
-      );
+      const resultado = await this.publicador.publicarPendentes(this.executor);
 
       for (const lag of resultado.lagsSegundosPublicados) {
         this.metricas.observarOutboxLag(lag);
@@ -85,26 +91,35 @@ export class ServicoPublicacaoOutbox implements OnModuleDestroy {
       if (resultado.reservados > 0) {
         this.logger.log(
           `Outbox: ${resultado.publicados} publicados, ` +
-          `${resultado.falhas} falhas, ` +
-          `${resultado.reservados} reservados.`,
+            `${resultado.falhas} falhas, ` +
+            `${resultado.reservados} reservados.`,
         );
       }
     } catch (erro) {
       this.publicador = null;
 
       const detalhe =
-        erro instanceof Error ? erro.stack ?? erro.message : String(erro);
+        erro instanceof Error ? (erro.stack ?? erro.message) : String(erro);
 
       this.logger.error(
         'Falha ao publicar eventos pendentes da Outbox.',
         detalhe,
       );
-    } finally {
-      this.executando = false;
     }
   }
 
-  onModuleDestroy(): void {
+  async onModuleDestroy(): Promise<void> {
+    this.encerrando = true;
+
+    if (this.execucaoEmAndamento) {
+      this.logger.log(
+        'Aguardando a conclusão da publicação da Outbox antes de encerrar.',
+      );
+
+      await this.execucaoEmAndamento;
+    }
+
     this.clienteSqs.destroy();
+    this.logger.log('Cliente SQS da Outbox encerrado.');
   }
 }

@@ -1,4 +1,3 @@
-
 import { Module } from '@nestjs/common';
 import { ConfigModule, ConfigService } from '@nestjs/config';
 import { MikroOrmModule } from '@mikro-orm/nestjs';
@@ -6,8 +5,8 @@ import { PostgreSqlDriver } from '@mikro-orm/postgresql';
 
 import { AppController } from './app.controller.js';
 import { AppService } from './app.service.js';
-import { DatabaseService } from './database/database.service.js';
-import { DatabaseController } from './database/database.controller.js';
+import { SaudeController } from './interfaces/saude/saude.controller.js';
+import { VerificadorSaudeService } from './infrastructure/saude/verificador-saude.service.js';
 
 @Module({
   imports: [
@@ -31,9 +30,8 @@ import { DatabaseController } from './database/database.controller.js';
         },
       }),
     }),
-
   ],
-  controllers: [AppController, DatabaseController],
-  providers: [AppService, DatabaseService],
+  controllers: [AppController, SaudeController],
+  providers: [AppService, VerificadorSaudeService],
 })
 export class AppModule {}

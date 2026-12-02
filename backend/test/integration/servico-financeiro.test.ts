@@ -559,6 +559,89 @@ describe('idempotência concorrente — PostgreSQL', () => {
       total_debitado: '25.00',
     });
   });
+
+  test('apostas simultâneas em carteiras diferentes mantêm saldos isolados', async () => {
+    const carteiraA = await criarCarteira('100.00');
+    const carteiraB = await criarCarteira('200.00');
+
+    const [resultadoA, resultadoB] = await Promise.all([
+      servico.processarAposta('carteira-isolada-a', dadosAposta(carteiraA, '30.00')),
+      servico.processarAposta('carteira-isolada-b', dadosAposta(carteiraB, '45.00')),
+    ]);
+
+    expect(resultadoA.status).toBe('PROCESSED');
+    expect(resultadoB.status).toBe('PROCESSED');
+
+    const [saldoA, saldoB] = await Promise.all([
+      servico.consultarCarteira(carteiraA.id),
+      servico.consultarCarteira(carteiraB.id),
+    ]);
+
+    expect(saldoA.balance.amount).toBe('70.00');
+    expect(saldoB.balance.amount).toBe('155.00');
+
+    const lancamentos = await banco.unsafe<
+      { wallet_id: string; total: number; valor: string }[]
+    >(
+      `SELECT wallet_id, COUNT(*)::int AS total, SUM(amount)::text AS valor
+       FROM wallet_ledger_entries
+       WHERE direction = 'DEBIT' AND wallet_id IN ($1, $2)
+       GROUP BY wallet_id`,
+      [carteiraA.id, carteiraB.id],
+    );
+
+    expect(lancamentos).toHaveLength(2);
+    expect(lancamentos).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ wallet_id: carteiraA.id, total: 1, valor: '30.00' }),
+        expect.objectContaining({ wallet_id: carteiraB.id, total: 1, valor: '45.00' }),
+      ]),
+    );
+  });
+
+  test('três instâncias concorrentes preservam a idempotência', async () => {
+    const carteira = await criarCarteira('100.00');
+    const aposta = dadosAposta(carteira, '25.00');
+    const chave = 'tres-instancias-mesma-chave';
+
+    const instancias = Array.from(
+      { length: 3 },
+      () => new ServicoFinanceiro(orm, new MetricasService()),
+    );
+
+    const resultados = await Promise.all(
+      Array.from({ length: 50 }, (_, indice) =>
+        instancias[indice % instancias.length].processarAposta(chave, aposta),
+      ),
+    );
+
+    expect(resultados).toHaveLength(50);
+    expect(resultados.filter((resultado) => !resultado.idempotentReplay)).toHaveLength(1);
+    expect(resultados.filter((resultado) => resultado.idempotentReplay)).toHaveLength(49);
+    expect(new Set(resultados.map((resultado) => resultado.transactionId)).size).toBe(1);
+
+    const saldo = await servico.consultarCarteira(carteira.id);
+    expect(saldo.balance.amount).toBe('75.00');
+
+    const transacoes = await banco.unsafe<{ total: number }[]>(
+      `SELECT COUNT(*)::int AS total
+       FROM wager_transactions
+       WHERE idempotency_key = $1`,
+      [chave],
+    );
+
+    expect(transacoes[0].total).toBe(1);
+
+    const debitos = await banco.unsafe<{ total: number; valor: string }[]>(
+      `SELECT COUNT(*)::int AS total,
+              COALESCE(SUM(amount), 0)::text AS valor
+       FROM wallet_ledger_entries
+       WHERE wallet_id = $1 AND direction = 'DEBIT'`,
+      [carteira.id],
+    );
+
+    expect(debitos[0]).toMatchObject({ total: 1, valor: '25.00' });
+  });
 });
 
 describe('consultas financeiras — PostgreSQL', () => {

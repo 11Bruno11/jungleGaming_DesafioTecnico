@@ -1,0 +1,35 @@
+
+# Dependências
+node_modules/
+.pnp/
+
+# Arquivos gerados
+dist/
+build/
+coverage/
+.tmp/
+.temp/
+
+# Configurações locais e segredos
+.env
+.env.*
+!.env.example
+
+# Logs
+*.log
+npm-debug.log*
+bun-debug.log*
+
+# Sistema operacional
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Editores
+.vscode/*
+!.vscode/extensions.json
+.idea/
+
+# Arquivos temporários
+*.tmp
+*.bak

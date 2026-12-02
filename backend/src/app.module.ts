@@ -31,6 +31,7 @@ import { DatabaseController } from './database/database.controller.js';
         },
       }),
     }),
+
   ],
   controllers: [AppController, DatabaseController],
   providers: [AppService, DatabaseService],

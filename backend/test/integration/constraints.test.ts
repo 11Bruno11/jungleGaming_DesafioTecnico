@@ -2,9 +2,29 @@ import { beforeEach, describe, expect, test } from 'bun:test';
 import { randomUUID } from 'node:crypto';
 import { SQL } from 'bun';
 
-const banco = new SQL(
-  process.env.DATABASE_URL ?? 'postgres://app:local_dev_only@localhost:5432/app_db',
-);
+const databaseUrl = process.env.DATABASE_URL_TEST;
+
+if (!databaseUrl) {
+  throw new Error(
+    'DATABASE_URL_TEST não definida. Os testes de integração exigem o banco app_test.',
+  );
+}
+
+let nomeBanco: string;
+
+try {
+  nomeBanco = new URL(databaseUrl).pathname.replace(/^\//, '');
+} catch {
+  throw new Error('DATABASE_URL_TEST contém uma URL inválida.');
+}
+
+if (nomeBanco !== 'app_test') {
+  throw new Error(
+    `Banco de testes inseguro: "${nomeBanco}". Esperado exclusivamente "app_test".`,
+  );
+}
+
+const banco = new SQL(databaseUrl);
 
 async function limparBanco(): Promise<void> {
   await banco.unsafe(

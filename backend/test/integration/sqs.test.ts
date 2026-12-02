@@ -1,7 +1,7 @@
 import { describe, expect, test } from 'bun:test';
 import {
+  CreateQueueCommand,
   DeleteMessageCommand,
-  GetQueueUrlCommand,
   ReceiveMessageCommand,
   SendMessageCommand,
   SQSClient,
@@ -16,7 +16,13 @@ const client = new SQSClient({
 describe('SQS (MiniStack)', () => {
   test('envia e recebe mensagem na fila FIFO de transações', async () => {
     const { QueueUrl } = await client.send(
-      new GetQueueUrlCommand({ QueueName: 'wager-transactions.fifo' }),
+      new CreateQueueCommand({
+        QueueName: 'wager-transactions-test.fifo',
+        Attributes: {
+          FifoQueue: 'true',
+          ContentBasedDeduplication: 'false',
+        },
+      }),
     );
     const corpo = JSON.stringify({ messageId: `teste-${Date.now()}`, type: 'SmokeTest' });
 

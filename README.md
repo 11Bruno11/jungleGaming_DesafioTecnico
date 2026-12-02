@@ -204,9 +204,17 @@ projeto_JungleGaming/
 
 A implementação possui testes unitários, de integração e E2E automatizados. A compilação e o lint também foram executados.
 
-Antes da entrega, ainda devem ser concluídos:
+Validação manual HTTP realizada em 02/12/2026:
 
-- Teste manual HTTP dos fluxos financeiros, incluindo criação de carteira, aposta, repetição idempotente, conferência do saldo e consulta da transação.
+- Criação de carteira com saldo inicial de R$ 100,00: HTTP 201.
+- Processamento de aposta BET de R$ 20,00: HTTP 201, status PROCESSED.
+- Repetição da mesma requisição com a mesma chave de idempotência: HTTP 200, mesma transação e sem novo débito.
+- Consulta da carteira: saldo persistido de R$ 80,00 e versão 2.
+- Consulta do ledger: um crédito inicial de R$ 100,00 e um débito de R$ 20,00.
+- Consulta da transação: status PROCESSED e saldo observado de R$ 80,00.
+
+Permanecem pendentes:
+
 - Revisão final dos requisitos do desafio.
 - Revisão dos avisos do lint e de pequenos pontos de limpeza dos testes.
 - Revisão final das instruções de execução e configuração.

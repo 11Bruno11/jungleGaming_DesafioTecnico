@@ -343,7 +343,7 @@ O lint atualmente apresenta avisos `typescript(await-thenable)` em expectativas 
 
 - **Autenticação:** não implementada, conforme priorização do desafio. O `AuthGuard` está registrado globalmente, mas retorna `true` temporariamente e não valida tokens. A interface `ProvedorIdentidadePort` define um ponto de extensão para futura integração com provedor externo. Nesta entrega, os endpoints permanecem acessíveis sem autenticação.
 - **Teste de carga:** ainda não realizado.
-- **Teste manual HTTP financeiro:** ainda pendente. Os testes automatizados não substituem a validação manual dos fluxos completos pela API.
+- **Teste manual HTTP financeiro:** validado em 02/12/2026 para criação de carteira, processamento de BET, replay idempotente e consultas de carteira, ledger e transação.
 - **Limpeza do teste SQS:** a limpeza de recursos do teste isolado de SQS ainda pode ser aprimorada.
 - **Lint:** existem avisos de `await-thenable` em expectativas de testes de integração.
 - **Infraestrutura:** o Docker Compose inicia PostgreSQL e MiniStack; a aplicação é iniciada separadamente pelo Bun. Não há serviço de aplicação ou Dockerfile configurado no Compose.

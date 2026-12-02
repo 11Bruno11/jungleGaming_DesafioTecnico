@@ -12,6 +12,7 @@ import { ConflictException } from '@nestjs/common';
 import { MikroORM, PostgreSqlDriver } from '@mikro-orm/postgresql';
 
 import { ServicoFinanceiro } from '../../src/application/servico-financeiro.js';
+import { MetricasService } from '../../src/infrastructure/observabilidade/metricas.service.js';
 import { TipoAposta } from '../../src/domain/transacao-aposta.js';
 import {
   CreateQueueCommand,
@@ -104,7 +105,7 @@ beforeAll(async () => {
     },
   });
 
-  servico = new ServicoFinanceiro(orm);
+  servico = new ServicoFinanceiro(orm, new MetricasService());
 });
 
 beforeEach(async () => {
@@ -1494,7 +1495,7 @@ describe('consumidor SQS — integração com MiniStack e PostgreSQL', () => {
 
       expect(envio.MessageId).toBeTruthy();
 
-      consumidor = new ServicoConsumidorSqs(servico);
+      consumidor = new ServicoConsumidorSqs(servico,new MetricasService());
 
       await consumidor.consumirMensagens();
 

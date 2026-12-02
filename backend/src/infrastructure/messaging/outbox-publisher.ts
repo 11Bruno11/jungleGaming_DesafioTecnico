@@ -44,6 +44,7 @@ export interface ResultadoPublicacaoOutbox {
   reservados: number;
   publicados: number;
   falhas: number;
+  lagsSegundosPublicados: number[];
 }
 
 export class PublicadorOutbox {
@@ -70,6 +71,7 @@ export class PublicadorOutbox {
       reservados: eventos.length,
       publicados: 0,
       falhas: 0,
+      lagsSegundosPublicados: [],
     };
 
     for (const evento of eventos) {
@@ -102,13 +104,18 @@ export class PublicadorOutbox {
         continue;
       }
 
+      const agoraPublicacao = new Date();
       const marcado = await this.repositorio.marcarPublicado(
         executor,
         evento.id,
+        agoraPublicacao,
       );
 
       if (marcado) {
         resultado.publicados += 1;
+        resultado.lagsSegundosPublicados.push(
+          (agoraPublicacao.getTime() - evento.occurred_at.getTime()) / 1000,
+        );
       } else {
         resultado.falhas += 1;
       }

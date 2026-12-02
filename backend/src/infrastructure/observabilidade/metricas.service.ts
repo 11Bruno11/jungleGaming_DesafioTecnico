@@ -21,19 +21,19 @@ export class MetricasService {
 
   private readonly retriesTotal = new client.Counter({
     name: 'wager_retries_total',
-    help: 'Reentregas de mensagens SQS após falha no processamento.',
+    help: 'Reentregas de mensagens SQS após a primeira entrega.',
     registers: [this.registro],
   });
 
   private readonly dlqTotal = new client.Counter({
-    name: 'wager_dlq_messages_total',
-    help: 'Mensagens que atingiram o limite de tentativas e seguiram para a DLQ.',
+    name: 'wager_dlq_eligible_messages_total',
+    help: 'Mensagens que falharam na quinta entrega e ficaram elegíveis para redrive à DLQ.',
     registers: [this.registro],
   });
 
   private readonly conflitosLockTotal = new client.Counter({
     name: 'wager_lock_conflicts_total',
-    help: 'Conflitos de concorrência resolvidos via idempotência (23505).',
+    help: 'Conflitos de bloqueio detectados pelo PostgreSQL (55P03/40P01).',
     registers: [this.registro],
   });
 
@@ -64,7 +64,7 @@ export class MetricasService {
     this.retriesTotal.inc();
   }
 
-  registrarEnvioParaDlq(): void {
+  registrarElegibilidadeParaDlq(): void {
     this.dlqTotal.inc();
   }
 

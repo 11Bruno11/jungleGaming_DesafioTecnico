@@ -863,9 +863,12 @@ export class ServicoFinanceiro {
                 };
             });
         } catch (erro) {
-            if (this.codigoPostgres(erro) === '23505') {
-                this.metricas.registrarConflitoDeLock();
+            const codigo = this.codigoPostgres(erro);
 
+            if (codigo === '55P03' || codigo === '40P01') {
+                this.metricas.registrarConflitoDeLock();
+            }
+            if (codigo === '23505') {
                 const existente = await this.orm.em.getConnection()
                     .execute<LinhaTransacao>(
                         `SELECT id, status, payload_hash, observed_balance,

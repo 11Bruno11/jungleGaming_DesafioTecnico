@@ -89,6 +89,7 @@ describe('publicador da Outbox', () => {
       reservados: 1,
       publicados: 1,
       falhas: 0,
+      lagsSegundosPublicados: [expect.any(Number)],
     });
 
     expect(comandoEnviado?.input.MessageGroupId).toBe('carteira-1');
@@ -188,6 +189,7 @@ describe('publicador da Outbox', () => {
       reservados: 0,
       publicados: 0,
       falhas: 0,
+      lagsSegundosPublicados: [],
     });
 
     expect(quantidadeEnvios).toBe(0);

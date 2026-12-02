@@ -157,13 +157,20 @@ export class WageringController {
     @Headers('x-correlation-id') correlationId: string | undefined,
     @Res({ passthrough: true }) resposta: Response,
   ) {
-    const pararTemporizador = this.metricas.iniciarTemporizador(dados.kind);
-    const resultado = await this.financeiro.processarAposta(
-      chave,
-      dados,
-      correlationId,
-    );
-    pararTemporizador();
+    const resultado = await (async () => {
+      const pararTemporizador =
+        this.metricas.iniciarTemporizador(dados.kind);
+
+      try {
+        return await this.financeiro.processarAposta(
+          chave,
+          dados,
+          correlationId,
+        );
+      } finally {
+        pararTemporizador();
+      }
+    })();
 
     this.metricas.registrarTransacao(resultado.status, dados.kind);
     if (resultado.idempotentReplay) {

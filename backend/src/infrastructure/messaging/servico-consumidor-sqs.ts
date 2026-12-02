@@ -12,6 +12,7 @@ import {
 } from '@aws-sdk/client-sqs';
 
 import { TipoAposta } from '../../domain/transacao-aposta.js';
+import { MetricasService } from '../observabilidade/metricas.service.js';
 import {
     ServicoFinanceiro,
     type DadosAposta,
@@ -22,6 +23,7 @@ const NOME_CONSUMIDOR = 'wager-transactions-v1';
 const INTERVALO_CONSUMO_MS = 1000;
 const TEMPO_ESPERA_SEGUNDOS = 5;
 const TEMPO_VISIBILIDADE_SEGUNDOS = 120;
+const LIMITE_TENTATIVAS_SQS = 5;
 
 @Injectable()
 export class ServicoConsumidorSqs implements OnModuleDestroy {
@@ -36,6 +38,7 @@ export class ServicoConsumidorSqs implements OnModuleDestroy {
 
     constructor(
         private readonly financeiro: ServicoFinanceiro,
+        private readonly metricas: MetricasService,
     ) {}
 
     private async obterUrlFila(): Promise<string> {
@@ -182,21 +185,38 @@ export class ServicoConsumidorSqs implements OnModuleDestroy {
             );
         }
 
+        const messageId = mensagem.MessageId;
+
         const { dados, correlationId } =
             this.interpretarMensagem(mensagem.Body);
 
         const chaveIdempotencia =
             `sqs:${dados.providerId}:${dados.externalTransactionId}`;
 
-        const resultado = await this.financeiro.processarAposta(
-            chaveIdempotencia,
-            dados,
-            correlationId,
-            {
-                consumerName: NOME_CONSUMIDOR,
-                messageId: mensagem.MessageId,
-            },
-        );
+        const resultado = await (async () => {
+            const pararTemporizador =
+                this.metricas.iniciarTemporizador(dados.kind);
+
+            try {
+                return await this.financeiro.processarAposta(
+                    chaveIdempotencia,
+                    dados,
+                    correlationId,
+                    {
+                        consumerName: NOME_CONSUMIDOR,
+                        messageId,
+                    },
+                );
+            } finally {
+                pararTemporizador();
+            }
+        })();
+
+        this.metricas.registrarTransacao(resultado.status, dados.kind);
+
+        if (resultado.idempotentReplay) {
+            this.metricas.registrarDuplicata('sqs');
+        }
 
         // A confirmação ocorre somente depois do commit financeiro.
         await this.cliente.send(
@@ -208,7 +228,7 @@ export class ServicoConsumidorSqs implements OnModuleDestroy {
 
         this.logger.log({
             message: 'Mensagem SQS processada e confirmada.',
-            messageId: mensagem.MessageId,
+            messageId,
             transactionId: resultado.transactionId,
             status: resultado.status,
             idempotentReplay: resultado.idempotentReplay,
@@ -236,9 +256,27 @@ export class ServicoConsumidorSqs implements OnModuleDestroy {
                     break;
                 }
 
+                const recebimentosInformados = Number(
+                    mensagem.Attributes?.ApproximateReceiveCount ?? '1',
+                );
+
+                const tentativaAtual =
+                    Number.isInteger(recebimentosInformados) &&
+                    recebimentosInformados > 0
+                        ? recebimentosInformados
+                        : 1;
+
+                if (tentativaAtual > 1) {
+                    this.metricas.registrarRetry();
+                }
+
                 try {
                     await this.processarMensagem(mensagem, urlFila);
                 } catch (erro) {
+                    if (tentativaAtual >= LIMITE_TENTATIVAS_SQS) {
+                        this.metricas.registrarElegibilidadeParaDlq();
+                    }
+
                     const detalhe =
                         erro instanceof Error
                             ? erro.stack ?? erro.message

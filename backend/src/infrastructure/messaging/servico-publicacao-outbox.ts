@@ -15,6 +15,7 @@ import {
   RepositorioOutbox,
   type ExecutorSqlOutbox,
 } from './outbox-repository.js';
+import { MetricasService } from '../observabilidade/metricas.service.js';
 
 const INTERVALO_PUBLICACAO_MS = 5000;
 
@@ -50,7 +51,10 @@ export class ServicoPublicacaoOutbox implements OnModuleDestroy {
     },
   };
 
-  constructor(private readonly orm: MikroORM) {}
+  constructor(
+    private readonly orm: MikroORM,
+    private readonly metricas: MetricasService,
+  ) {}
 
   @Interval(INTERVALO_PUBLICACAO_MS)
   async publicarEventosPendentes(): Promise<void> {
@@ -73,6 +77,10 @@ export class ServicoPublicacaoOutbox implements OnModuleDestroy {
       const resultado = await this.publicador.publicarPendentes(
         this.executor,
       );
+
+      for (const lag of resultado.lagsSegundosPublicados) {
+        this.metricas.observarOutboxLag(lag);
+      }
 
       if (resultado.reservados > 0) {
         this.logger.log(

@@ -8,9 +8,13 @@ import { ScheduleModule } from '@nestjs/schedule';
 import { AppController } from './app.controller.js';
 import { AppService } from './app.service.js';
 import { SaudeController } from './interfaces/saude/saude.controller.js';
+import { WageringController } from './interfaces/wagering/wagering.controller.js';
 import { AuthGuard } from './interfaces/auth/auth.guard.js';
 import { VerificadorSaudeService } from './infrastructure/saude/verificador-saude.service.js';
 import { ServicoPublicacaoOutbox } from './infrastructure/messaging/servico-publicacao-outbox.js';
+import { ServicoFinanceiro } from './application/servico-financeiro.js';
+import { ServicoReprocessamentoReferencias } from './infrastructure/messaging/servico-reprocessamento-referencias.js';
+import { ServicoConsumidorSqs } from './infrastructure/messaging/servico-consumidor-sqs.js';
 
 @Module({
   imports: [
@@ -37,15 +41,15 @@ import { ServicoPublicacaoOutbox } from './infrastructure/messaging/servico-publ
       }),
     }),
   ],
-  controllers: [AppController, SaudeController],
+  controllers: [AppController, SaudeController, WageringController],
   providers: [
     AppService,
     VerificadorSaudeService,
     ServicoPublicacaoOutbox,
-    {
-      provide: APP_GUARD,
-      useClass: AuthGuard,
-    },
+    ServicoFinanceiro,
+    ServicoReprocessamentoReferencias,
+    ServicoConsumidorSqs,
+    { provide: APP_GUARD, useClass: AuthGuard },
   ],
 })
 export class AppModule {}

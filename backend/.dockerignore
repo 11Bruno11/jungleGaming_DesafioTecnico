@@ -1,0 +1,30 @@
+# Dependências e arquivos locais
+node_modules
+.pnp
+
+# Saídas de compilação e testes
+dist
+build
+coverage
+.tmp
+.temp
+test
+
+# Segredos e configurações locais
+.env
+.env.*
+!.env.example
+
+# Controle de versão e ferramentas
+.git
+.github
+.vscode
+.idea
+.agents
+.claude
+
+# Logs e arquivos temporários
+*.log
+*.tmp
+*.bak
+*.tsbuildinfo

@@ -14,26 +14,96 @@ As decisões de arquitetura, garantias de consistência e limitações conhecida
 - **PostgreSQL 16** — persistência transacional e fonte da verdade.
 - **MikroORM 7** — acesso ao banco e migrações.
 - **MiniStack** — emulador local do Amazon SQS.
-- **Docker Compose** — inicialização da infraestrutura local.
+- **Docker Compose** — inicialização da infraestrutura e da aplicação.
 - **decimal.js** — operações financeiras com precisão decimal.
 
 ## Pré-requisitos
 
 - Windows 10/11, Linux ou macOS.
-- Docker Desktop em execução.
-- Bun 1.x.
+- Docker Desktop ou Docker Engine com Docker Compose.
+- Bun 1.x (necessário para execução local e testes).
 - Git.
 
 ## Como executar
 
 Os comandos abaixo consideram o PowerShell no Windows.
 
-### 1. Iniciar a infraestrutura
+Existem duas formas de executar o projeto: pelo Docker Compose, que inicia todo o ambiente, ou diretamente com Bun, indicado para desenvolvimento e depuração.
+
+### 1. Execução completa com Docker Compose
+
+Na raiz do repositório, execute:
+
+```powershell
+docker compose up --build -d
+```
+
+O Docker Compose inicia os seguintes serviços:
+
+- PostgreSQL 16 na porta `5432`.
+- MiniStack na porta `4566`.
+- API NestJS na porta `3000`.
+
+O container da aplicação realiza automaticamente as seguintes etapas:
+
+1. Aguarda o PostgreSQL ficar saudável.
+2. Tenta aplicar as migrations do banco de dados.
+3. Aguarda a disponibilidade do MiniStack por meio de tentativas de criação das filas.
+4. Cria e configura as filas SQS e a DLQ.
+5. Inicia a API NestJS em modo de produção.
+
+A API ficará disponível em:
+
+`http://localhost:3000`
+
+Para acompanhar os logs da aplicação:
+
+```powershell
+docker compose logs -f app
+```
+
+Para consultar o estado dos serviços:
+
+```powershell
+docker compose ps
+```
+
+Para acompanhar os logs de todos os serviços:
+
+```powershell
+docker compose logs -f
+```
+
+Para reconstruir a imagem e reiniciar os serviços:
+
+```powershell
+docker compose up --build -d
+```
+
+Para encerrar os serviços:
+
+```powershell
+docker compose down
+```
+
+Os volumes do PostgreSQL e do MiniStack são persistentes. Para remover também os dados armazenados nesses volumes:
+
+```powershell
+docker compose down -v
+```
+
+**Atenção:** o comando `docker compose down -v` remove os volumes e apaga os dados persistidos do ambiente local.
+
+### 2. Execução local com Bun
+
+Essa opção permite executar a API diretamente no ambiente de desenvolvimento, mantendo PostgreSQL e MiniStack em containers.
+
+#### 2.1. Iniciar a infraestrutura
 
 Na raiz do repositório:
 
 ```powershell
-docker compose up -d
+docker compose up -d postgres ministack
 ```
 
 O Compose inicia:
@@ -41,16 +111,14 @@ O Compose inicia:
 - PostgreSQL 16 na porta `5432`.
 - MiniStack na porta `4566`.
 
-A aplicação NestJS é executada separadamente, dentro de `backend`.
-
-### 2. Instalar as dependências
+#### 2.2. Instalar as dependências
 
 ```powershell
 Set-Location .\backend
 bun install
 ```
 
-### 3. Configurar as variáveis de ambiente
+#### 2.3. Configurar as variáveis de ambiente
 
 Crie o arquivo `.env` somente se ele ainda não existir:
 
@@ -64,7 +132,13 @@ Confira as configurações antes de iniciar a aplicação.
 
 #### Banco de dados
 
-As variáveis de conexão com o PostgreSQL devem corresponder à configuração da infraestrutura local.
+As variáveis de conexão com o PostgreSQL devem corresponder à configuração da infraestrutura local:
+
+- `DATABASE_HOST=localhost`
+- `DATABASE_PORT=5432`
+- `DATABASE_USER=app`
+- `DATABASE_PASSWORD=local_dev_only`
+- `DATABASE_NAME=app_db`
 
 A variável `DATABASE_URL_TEST` deve apontar para o banco exclusivo de testes, `app_test`.
 
@@ -92,16 +166,18 @@ As variáveis `AWS_TRANSACTIONS_QUEUE_URL` e `AWS_EVENTS_QUEUE_URL` são opciona
 
 Isso permite utilizar a configuração local sem precisar informar manualmente as URLs, desde que as filas tenham sido criadas.
 
-### 4. Aplicar as migrações
+#### 2.4. Aplicar as migrações
+
+Execute dentro de `backend`:
 
 ```powershell
-bunx mikro-orm migration:up --config ./src/mikro-orm.config.ts
+bun run migration:up
 ```
 
-### 5. Criar as filas SQS
+#### 2.5. Criar as filas SQS
 
 ```powershell
-bun src/infrastructure/messaging/create-queues.ts
+bun run infra:filas
 ```
 
 São criadas as filas:
@@ -112,7 +188,7 @@ São criadas as filas:
 
 A fila principal possui política de redirecionamento para a DLQ após o limite configurado de tentativas.
 
-### 6. Iniciar a aplicação
+#### 2.6. Iniciar a aplicação
 
 ```powershell
 bun run start:dev
@@ -220,10 +296,13 @@ projeto_JungleGaming/
 │   │   ├── infrastructure/    # Banco, SQS, métricas e saúde
 │   │   ├── interfaces/        # Controllers e interfaces HTTP
 │   │   └── migrations/        # Migrações versionadas
-│   └── test/
-│       ├── unit/
-│       ├── integration/
-│       └── app.e2e.test.ts
+│   ├── test/
+│   │   ├── unit/
+│   │   ├── integration/
+│   │   └── app.e2e.test.ts
+│   ├── Dockerfile
+│   ├── docker-entrypoint.sh
+│   └── .dockerignore
 ├── infrastructure/
 ├── docker-compose.yml
 ├── README.md

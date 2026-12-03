@@ -45,6 +45,22 @@ A aplicação utiliza um script de inicialização que aguarda as dependências,
 
 O serviço da aplicação possui healthcheck baseado no endpoint `/health/ready` e política de reinicialização `unless-stopped`.
 
+### 2.1 Topologia distribuída validada
+
+Além da instância principal disponibilizada pelo Docker Compose, foram iniciados dois containers independentes utilizando a mesma imagem e configuração da aplicação:
+
+| Instância | Porta HTTP no host | Porta interna |
+|---|---:|---:|
+| API 1 | 3000 | 3000 |
+| API 2 | 3001 | 3000 |
+| API 3 | 3002 | 3000 |
+
+As três instâncias compartilham o PostgreSQL e o MiniStack, mas executam processos NestJS independentes, com seus próprios serviços, conexões e ciclos de publicação da Outbox.
+
+As três instâncias foram verificadas individualmente pelo endpoint `/health/ready`, retornando HTTP 200 e indicando PostgreSQL e SQS saudáveis.
+
+Essa topologia foi utilizada nos testes de concorrência HTTP distribuída descritos na seção 12.
+
 ## 3. Dinheiro e precisão financeira
 
 Valores monetários são transportados como texto decimal, por exemplo, `"25.00"`.
@@ -204,9 +220,17 @@ Exemplo:
 - Duas apostas simultâneas de R$ 80,00.
 - Resultado esperado: uma aposta processada, uma rejeitada e saldo final de R$ 20,00.
 
-O teste de integração valida esse cenário.
+O teste de integração valida esse cenário. O mesmo comportamento também foi comprovado por requisições HTTP concorrentes distribuídas entre duas instâncias reais da API.
 
 Também são testadas várias requisições concorrentes com a mesma chave de idempotência, garantindo que o débito não seja duplicado.
+
+### 8.3 Idempotência entre processos
+
+A garantia de idempotência não depende de variáveis em memória ou de um mecanismo local de exclusão mútua.
+
+As instâncias compartilham o PostgreSQL, que controla a unicidade e a persistência da operação. Assim, requisições recebidas por processos diferentes podem reconhecer a mesma operação já processada e devolver seu resultado original.
+
+O campo `idempotentReplay` permite identificar respostas recuperadas por replay.
 
 ## 9. Regras de processamento financeiro
 
@@ -261,7 +285,7 @@ Existe uma janela em que o SQS pode aceitar a mensagem, mas o processo falhar an
 
 Nesse caso, o evento poderá ser enviado novamente.
 
-Esse comportamento é compatível com a estratégia de entrega pelo menos uma vez. Não existe garantia geral de `exactly-once` entre PostgreSQL e SQS.
+Esse comportamento é compatível com a estratégia `at-least-once` (entrega pelo menos uma vez). Não existe garantia geral de `exactly-once` entre PostgreSQL e SQS.
 
 A fila FIFO utiliza o identificador do evento como identificador de deduplicação. Isso permite ao SQS suprimir envios repetidos dentro de sua janela de deduplicação, mas não substitui a idempotência persistente dos consumidores.
 
@@ -309,7 +333,7 @@ A reconciliação registra divergências entre o saldo persistido e o saldo reco
 
 ## 12. Estratégia de testes
 
-### Testes unitários
+### 12.1 Testes unitários
 
 Comando:
 
@@ -317,7 +341,7 @@ Comando:
 
 Validam regras de domínio, dinheiro, carteira, estados, eventos, métricas e comportamento isolado do publicador e do encerramento dos serviços.
 
-### Testes de integração
+### 12.2 Testes de integração
 
 Comandos individuais:
 
@@ -350,7 +374,116 @@ Os cenários cobertos incluem:
 - Interrupção abrupta real de um processo publicador e recuperação por outro processo.
 - Envio, recebimento e redirecionamento de mensagens SQS para DLQ.
 
-### Testes E2E
+### 12.3 Testes HTTP distribuídos com três instâncias reais
+
+Em 03/12/2026, foram executados testes manuais de integração HTTP utilizando três processos independentes da API, nas portas 3000, 3001 e 3002.
+
+As três instâncias retornaram HTTP 200 no endpoint `/health/ready`, confirmando conectividade com PostgreSQL e SQS.
+
+#### Cenário A — cinquenta requisições simultâneas da mesma aposta
+
+Foi criada uma carteira com saldo inicial de R$ 100,00. Em seguida, 50 requisições HTTP foram iniciadas sem aguardar individualmente a conclusão das anteriores.
+
+Todas utilizaram:
+
+- O mesmo `providerId`.
+- O mesmo `externalTransactionId`.
+- A mesma chave `Idempotency-Key`.
+- O mesmo jogador e carteira.
+- O mesmo payload de aposta `BET` de R$ 80,00.
+
+A distribuição foi realizada em round-robin:
+
+| Instância | Porta | Requisições |
+|---|---:|---:|
+| API 1 | 3000 | 17 |
+| API 2 | 3001 | 17 |
+| API 3 | 3002 | 16 |
+| **Total** | | **50** |
+
+Resultados HTTP coletados individualmente:
+
+| Resultado | Quantidade |
+|---|---:|
+| HTTP 201 — processamento original | 1 |
+| HTTP 200 — replay idempotente | 49 |
+| Total de respostas | 50 |
+
+As 50 respostas retornaram:
+
+- `status`: `PROCESSED`.
+- O mesmo `transactionId`.
+- Uma resposta original com `idempotentReplay: false`.
+- 49 respostas com `idempotentReplay: true`.
+
+O identificador de transação retornado nas 50 respostas foi:
+
+`6bcefcfd-6636-419e-8a40-4b477e0b4133`
+
+A consulta posterior à API confirmou uma única transação persistida para o identificador externo utilizado.
+
+O ledger apresentou exatamente dois lançamentos:
+
+1. Crédito inicial de R$ 100,00.
+2. Débito único de R$ 80,00, associado à transação processada.
+
+O saldo final foi R$ 20,00, versão 2.
+
+A reconciliação retornou:
+
+| Campo | Resultado |
+|---|---:|
+| Saldo da carteira | R$ 20,00 |
+| Saldo reconstruído pelo ledger | R$ 20,00 |
+| Diferença | R$ 0,00 |
+| Lançamentos | 2 |
+| `consistent` | `true` |
+
+Esse cenário comprova a idempotência persistente entre três processos HTTP independentes, com 50 respostas efetivamente coletadas e somente um efeito financeiro.
+
+#### Cenário B — duas apostas distintas concorrendo pelo mesmo saldo
+
+Foi criada outra carteira com saldo inicial de R$ 100,00.
+
+Duas requisições HTTP distintas, cada uma solicitando uma aposta `BET` de R$ 80,00, foram enviadas concorrentemente para instâncias diferentes:
+
+| Requisição | Instância | Resposta HTTP | Resultado |
+|---|---:|---:|---|
+| Aposta A | 3000 | 201 | `PROCESSED` |
+| Aposta B | 3001 | 422 | `REJECTED` |
+
+A transação rejeitada apresentou `failureCode: INSUFFICIENT_FUNDS`.
+
+As duas transações foram persistidas, cada uma com seu identificador externo e sua própria chave de idempotência.
+
+A consulta do ledger confirmou:
+
+- Um crédito inicial de R$ 100,00.
+- Um único débito de R$ 80,00.
+- Nenhum débito associado à aposta rejeitada.
+
+O saldo final foi R$ 20,00, versão 2.
+
+A reconciliação retornou diferença de R$ 0,00 e `consistent: true`.
+
+Esse cenário comprova o controle de concorrência por carteira entre instâncias independentes, impedindo que duas apostas distintas consumam o mesmo saldo.
+
+#### Conclusão dos testes HTTP distribuídos
+
+Os dois cenários foram validados por HTTP contra a infraestrutura local com PostgreSQL, MiniStack e três processos reais da API.
+
+As evidências demonstram:
+
+- Idempotência persistente entre instâncias.
+- Replay da resposta original.
+- Ausência de débitos duplicados.
+- Serialização de operações financeiras concorrentes sobre a mesma carteira.
+- Persistência das transações processadas e rejeitadas.
+- Consistência entre saldo e razão financeiro.
+
+Esses testes são validações funcionais de concorrência distribuída. Não representam um benchmark de capacidade, throughput máximo ou teste de estresse prolongado.
+
+### 12.4 Testes E2E
 
 Comando:
 
@@ -358,7 +491,7 @@ Comando:
 
 Validam a inicialização HTTP e os endpoints de raiz, saúde e métricas. Os testes de saúde utilizam dependências simuladas para isolar os controllers.
 
-### Compilação e lint
+### 12.5 Compilação e lint
 
 Comandos:
 
@@ -377,8 +510,7 @@ Os avisos do lint não foram ocultados pela remoção indiscriminada de `await`.
 ## 13. Limitações conhecidas
 
 - **Autenticação:** não implementada, conforme priorização do desafio. O `AuthGuard` está registrado globalmente, mas retorna `true` temporariamente e não valida tokens. A interface `ProvedorIdentidadePort` define um ponto de extensão para futura integração com provedor externo. Nesta entrega, os endpoints permanecem acessíveis sem autenticação.
-- **Teste de carga:** ainda não realizado.
-- **Teste manual HTTP financeiro:** validado em 02/12/2026 para criação de carteira, processamento de BET, replay idempotente e consultas de carteira, ledger e transação.
+- **Teste de carga:** não foi realizado benchmark formal de throughput, latência sob carga prolongada ou capacidade máxima. Foram realizados testes funcionais de concorrência HTTP distribuída com 50 requisições simultâneas.
 - **Entrega de eventos:** a integração PostgreSQL/SQS utiliza entrega pelo menos uma vez. A deduplicação FIFO possui janela limitada e não representa garantia geral de `exactly-once`.
 - **Lint:** existem 16 avisos `typescript(await-thenable)` em expectativas de testes de integração, sem erros de lint.
 - **Persistência do MiniStack:** foi validada a restauração das filas após parada normal e reinicialização. Não foram validados cenários de corrupção do estado persistido ou falha de energia.

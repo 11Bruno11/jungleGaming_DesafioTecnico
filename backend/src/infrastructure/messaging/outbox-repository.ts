@@ -22,6 +22,25 @@ export interface OpcoesBuscaOutbox {
   duracaoReservaMs?: number;
 }
 
+function converterDataOutbox(
+  valor: Date | string | null,
+  campo: string,
+): Date | null {
+  if (valor === null) {
+    return null;
+  }
+
+  const data = valor instanceof Date ? valor : new Date(valor);
+
+  if (Number.isNaN(data.getTime())) {
+    throw new Error(
+      `A Outbox retornou uma data inválida no campo "${campo}".`,
+    );
+  }
+
+  return data;
+}
+
 export class RepositorioOutbox {
   async registrar(
     executor: ExecutorSqlOutbox,
@@ -66,23 +85,32 @@ export class RepositorioOutbox {
     }
 
     const linhas = await executor.unsafe<EventoPendenteOutbox>(
-      `WITH eventos_selecionados AS (
-         SELECT id
-         FROM outbox_messages
-         WHERE published_at IS NULL
+      `WITH parametros AS (
+         SELECT
+           $1::timestamptz AS agora,
+           $2::integer AS limite,
+           $3::integer AS duracao_reserva_ms
+       ),
+       eventos_selecionados AS (
+         SELECT evento.id
+         FROM outbox_messages AS evento
+         CROSS JOIN parametros
+         WHERE evento.published_at IS NULL
            AND (
-             next_attempt_at IS NULL
-             OR next_attempt_at <= $1
+             evento.next_attempt_at IS NULL
+             OR evento.next_attempt_at <= parametros.agora
            )
-         ORDER BY occurred_at ASC, id ASC
-         FOR UPDATE SKIP LOCKED
-         LIMIT $2
+         ORDER BY evento.occurred_at ASC, evento.id ASC
+         FOR UPDATE OF evento SKIP LOCKED
+         LIMIT (SELECT limite FROM parametros)
        )
        UPDATE outbox_messages AS evento
        SET
          attempts = evento.attempts + 1,
-         next_attempt_at = $1 + ($3 * interval '1 millisecond')
-       FROM eventos_selecionados
+         next_attempt_at =
+           parametros.agora +
+           (parametros.duracao_reserva_ms * interval '1 millisecond')
+       FROM eventos_selecionados, parametros
        WHERE evento.id = eventos_selecionados.id
        RETURNING
          evento.id,
@@ -98,6 +126,18 @@ export class RepositorioOutbox {
 
     return linhas.map((linha) => ({
       ...linha,
+      occurred_at: converterDataOutbox(
+        linha.occurred_at,
+        'occurred_at',
+      )!,
+      next_attempt_at: converterDataOutbox(
+        linha.next_attempt_at,
+        'next_attempt_at',
+      ),
+      published_at: converterDataOutbox(
+        linha.published_at,
+        'published_at',
+      ),
       payload:
         typeof linha.payload === 'string'
           ? JSON.parse(linha.payload) as Record<string, unknown>
@@ -140,4 +180,3 @@ export class RepositorioOutbox {
     return linhas.length > 0;
   }
 }
-

@@ -71,11 +71,17 @@ function criarExecutorIsolado(
       consulta: string,
       parametros: unknown[] = [],
     ): PromiseLike<T[]> {
-      if (consulta.includes('WITH eventos_selecionados')) {
+      if (consulta.includes('WITH parametros AS')) {
         const consultaIsolada = consulta.replace(
-          'WHERE published_at IS NULL',
-          'WHERE published_at IS NULL AND aggregate_id = $4',
+          'WHERE evento.published_at IS NULL',
+          'WHERE evento.published_at IS NULL AND evento.aggregate_id = $4',
         );
+
+        if (consultaIsolada === consulta) {
+          throw new Error(
+            'Não foi possível aplicar o isolamento por aggregate_id na consulta da Outbox.',
+          );
+        }
 
         return conexao.unsafe<T>(
           consultaIsolada,

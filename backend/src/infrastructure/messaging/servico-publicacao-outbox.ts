@@ -30,9 +30,33 @@ export class ServicoPublicacaoOutbox implements OnModuleDestroy {
       consulta: string,
       parametros?: unknown[],
     ): Promise<T[]> => {
+      const parametrosOriginais = parametros ?? [];
+      const parametrosFormatados: unknown[] = [];
+
+      const consultaFormatada = consulta.replace(
+        /\$(\d+)/g,
+        (_marcador, indice: string) => {
+          const posicao = Number(indice) - 1;
+
+          if (
+            !Number.isInteger(posicao) ||
+            posicao < 0 ||
+            posicao >= parametrosOriginais.length
+          ) {
+            throw new Error(
+              `Placeholder SQL inválido ou sem parâmetro associado: $${indice}.`,
+            );
+          }
+
+          parametrosFormatados.push(parametrosOriginais[posicao]);
+
+          return '?';
+        },
+      );
+
       const resultado: unknown = await this.orm.em
         .getConnection()
-        .execute(consulta, parametros, 'all');
+        .execute(consultaFormatada, parametrosFormatados, 'all');
 
       if (Array.isArray(resultado)) {
         return resultado as T[];

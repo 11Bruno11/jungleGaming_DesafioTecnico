@@ -941,6 +941,92 @@ describe('reversões financeiras — PostgreSQL', () => {
     expect([...lancamentos]).toEqual([{ direction: 'DEBIT', amount: '30.00' }]);
   });
 
+  test('permite REFUND e ROLLBACK sobre a mesma referência', async () => {
+    const carteira = await criarCarteira('100.00');
+    const aposta = dadosAposta(carteira, '25.00');
+
+    const bet = await servico.processarAposta(
+      'reversoes-distintas-bet-original',
+      aposta,
+    );
+
+    const refund = await servico.processarAposta(
+      'reversoes-distintas-refund',
+      {
+        ...dadosAposta(carteira, '25.00'),
+        kind: TipoAposta.Reembolso,
+        referenceExternalTransactionId: aposta.externalTransactionId,
+      },
+    );
+
+    const rollback = await servico.processarAposta(
+      'reversoes-distintas-rollback',
+      {
+        ...dadosAposta(carteira, '25.00'),
+        kind: TipoAposta.Estorno,
+        referenceExternalTransactionId: aposta.externalTransactionId,
+      },
+    );
+
+    expect(bet.status).toBe('PROCESSED');
+    expect(refund).toMatchObject({
+      status: 'PROCESSED',
+      balance: { amount: '100.00', currency: 'BRL' },
+    });
+    expect(rollback).toMatchObject({
+      status: 'PROCESSED',
+      balance: { amount: '125.00', currency: 'BRL' },
+    });
+
+    const reversoes = await banco.unsafe<
+      { kind: string; reference_transaction_id: string }[]
+    >(
+      `SELECT kind, reference_transaction_id
+       FROM wager_transactions
+       WHERE id IN ($1, $2)
+       ORDER BY kind`,
+      [refund.transactionId, rollback.transactionId],
+    );
+
+    expect(reversoes).toEqual([
+      {
+        kind: 'REFUND',
+        reference_transaction_id: bet.transactionId,
+      },
+      {
+        kind: 'ROLLBACK',
+        reference_transaction_id: bet.transactionId,
+      },
+    ]);
+
+    const lancamentosRefund = await banco.unsafe<
+      { direction: string; amount: string }[]
+    >(
+      `SELECT direction, amount::text
+       FROM wallet_ledger_entries
+       WHERE transaction_id = $1`,
+      [refund.transactionId],
+    );
+
+    const lancamentosRollback = await banco.unsafe<
+      { direction: string; amount: string }[]
+    >(
+      `SELECT direction, amount::text
+       FROM wallet_ledger_entries
+       WHERE transaction_id = $1`,
+      [rollback.transactionId],
+    );
+
+    expect(lancamentosRefund).toEqual([
+      { direction: 'CREDIT', amount: '25.00' },
+    ]);
+    expect(lancamentosRollback).toEqual([
+      { direction: 'CREDIT', amount: '25.00' },
+    ]);
+
+    const carteiraFinal = await servico.consultarCarteira(carteira.id);
+    expect(carteiraFinal.balance.amount).toBe('125.00');
+  });
   test('rejeita REFUND quando a referência não é uma BET', async () => {
     const carteira = await criarCarteira('100.00');
     const ganho = {

@@ -21,8 +21,11 @@ import { criarClienteSqs } from './cliente-sqs.js';
 
 const NOME_CONSUMIDOR = 'wager-transactions-v1';
 const INTERVALO_CONSUMO_MS = 1000;
-const TEMPO_ESPERA_SEGUNDOS = 5;
-const TEMPO_VISIBILIDADE_SEGUNDOS = 120;
+const TEMPO_ESPERA_SEGUNDOS = (): number =>
+    Number(process.env.SQS_WAIT_TIME_SECONDS ?? 5);
+
+const TEMPO_VISIBILIDADE_SEGUNDOS = (): number =>
+    Number(process.env.SQS_VISIBILITY_TIMEOUT_SECONDS ?? 120);
 const LIMITE_TENTATIVAS_SQS = 5;
 
 @Injectable()
@@ -243,8 +246,8 @@ export class ServicoConsumidorSqs implements OnModuleDestroy {
                 new ReceiveMessageCommand({
                     QueueUrl: urlFila,
                     MaxNumberOfMessages: 1,
-                    WaitTimeSeconds: TEMPO_ESPERA_SEGUNDOS,
-                    VisibilityTimeout: TEMPO_VISIBILIDADE_SEGUNDOS,
+                    WaitTimeSeconds: TEMPO_ESPERA_SEGUNDOS(),
+                    VisibilityTimeout: TEMPO_VISIBILIDADE_SEGUNDOS(),
                     MessageSystemAttributeNames: [
                         'ApproximateReceiveCount',
                     ],

@@ -130,3 +130,21 @@ Nest is an MIT-licensed open source project. It can grow thanks to the sponsors 
 ## License
 
 Nest is [MIT licensed](https://github.com/nestjs/nest/blob/master/LICENSE).
+
+## Configuração do consumidor SQS
+
+O consumidor da fila `wager-transactions.fifo` aceita as seguintes
+variáveis de ambiente:
+
+| Variável                         | Padrão | Descrição                                                                                              |
+| -------------------------------- | -----: | ------------------------------------------------------------------------------------------------------ |
+| `SQS_WAIT_TIME_SECONDS`          |    `5` | Tempo de espera, em segundos, na leitura longa de mensagens do SQS.                                    |
+| `SQS_VISIBILITY_TIMEOUT_SECONDS` |  `120` | Tempo, em segundos, durante o qual uma mensagem recebida permanece invisível para outros consumidores. |
+
+Essas variáveis são opcionais. Na ausência delas, o consumidor utiliza
+os valores padrão indicados na tabela.
+
+Nos testes de integração, os valores podem ser reduzidos para acelerar
+cenários de retentativa e redirecionamento de mensagens para a DLQ.
+Esses valores reduzidos são exclusivos dos testes e não representam
+a configuração recomendada para produção.

@@ -4,6 +4,15 @@ import { SQL } from 'bun';
 
 import { WalletBalanceChanged } from '../../src/domain/eventos/wallet-balance-changed.js';
 import { RepositorioOutbox } from '../../src/infrastructure/messaging/outbox-repository.js';
+import { PublicadorOutbox } from '../../src/infrastructure/messaging/outbox-publisher.js';
+import {
+  CreateQueueCommand,
+  DeleteMessageCommand,
+  DeleteQueueCommand,
+  ReceiveMessageCommand,
+  SendMessageCommand,
+} from '@aws-sdk/client-sqs';
+import { criarClienteSqs } from '../../src/infrastructure/messaging/cliente-sqs.js';
 
 const databaseUrl = process.env.DATABASE_URL_TEST;
 
@@ -53,6 +62,28 @@ function criarEvento(): WalletBalanceChanged {
   });
 }
 
+function criarExecutorIsolado(aggregateId: string) {
+  return {
+    unsafe<T = Record<string, unknown>>(
+      consulta: string,
+      parametros: unknown[] = [],
+    ): PromiseLike<T[]> {
+      if (consulta.includes('WITH eventos_selecionados')) {
+        const consultaIsolada = consulta.replace(
+          'WHERE published_at IS NULL',
+          'WHERE published_at IS NULL AND aggregate_id = $4',
+        );
+
+        return banco.unsafe<T>(
+          consultaIsolada,
+          [...parametros, aggregateId],
+        );
+      }
+
+      return banco.unsafe<T>(consulta, parametros);
+    },
+  };
+}
 afterEach(async () => {
   if (eventosCriados.length > 0) {
     await banco.unsafe(
@@ -94,11 +125,13 @@ describe('repositório da Outbox', () => {
 
   test('reserva eventos pendentes e incrementa as tentativas', async () => {
     const evento = criarEvento();
+    const executorEvento = criarExecutorIsolado(evento.aggregateId);
+
     const agora = new Date();
 
     await repositorio.registrar(banco, evento);
 
-    const primeiraBusca = await repositorio.buscarPendentes(banco, {
+    const primeiraBusca = await repositorio.buscarPendentes(executorEvento, {
       agora,
       limite: 10,
       duracaoReservaMs: 60_000,
@@ -108,7 +141,7 @@ describe('repositório da Outbox', () => {
     expect(primeiraBusca[0].id).toBe(evento.eventId);
     expect(primeiraBusca[0].attempts).toBe(1);
 
-    const segundaBusca = await repositorio.buscarPendentes(banco, {
+    const segundaBusca = await repositorio.buscarPendentes(executorEvento, {
       agora,
       limite: 10,
       duracaoReservaMs: 60_000,
@@ -119,16 +152,18 @@ describe('repositório da Outbox', () => {
 
   test('permite nova tentativa depois que a reserva expira', async () => {
     const evento = criarEvento();
+    const executorEvento = criarExecutorIsolado(evento.aggregateId);
+
     const agora = new Date();
 
     await repositorio.registrar(banco, evento);
 
-    await repositorio.buscarPendentes(banco, {
+    await repositorio.buscarPendentes(executorEvento, {
       agora,
       duracaoReservaMs: 60_000,
     });
 
-    const novaBusca = await repositorio.buscarPendentes(banco, {
+    const novaBusca = await repositorio.buscarPendentes(executorEvento, {
       agora: new Date(agora.getTime() + 61_000),
       duracaoReservaMs: 60_000,
     });
@@ -139,11 +174,13 @@ describe('repositório da Outbox', () => {
 
   test('registra a falha e permite nova tentativa após o prazo informado', async () => {
     const evento = criarEvento();
+    const executorEvento = criarExecutorIsolado(evento.aggregateId);
+
     const agora = new Date();
 
     await repositorio.registrar(banco, evento);
 
-    await repositorio.buscarPendentes(banco, {
+    await repositorio.buscarPendentes(executorEvento, {
       agora,
       duracaoReservaMs: 60_000,
     });
@@ -158,13 +195,13 @@ describe('repositório da Outbox', () => {
 
     expect(atualizado).toBe(true);
 
-    const buscaAntesDoPrazo = await repositorio.buscarPendentes(banco, {
+    const buscaAntesDoPrazo = await repositorio.buscarPendentes(executorEvento, {
       agora: new Date(agora.getTime() + 4_000),
     });
 
     expect(buscaAntesDoPrazo).toHaveLength(0);
 
-    const buscaDepoisDoPrazo = await repositorio.buscarPendentes(banco, {
+    const buscaDepoisDoPrazo = await repositorio.buscarPendentes(executorEvento, {
       agora: new Date(agora.getTime() + 6_000),
     });
 
@@ -174,11 +211,13 @@ describe('repositório da Outbox', () => {
 
   test('marca como publicado e impede nova reserva', async () => {
     const evento = criarEvento();
+    const executorEvento = criarExecutorIsolado(evento.aggregateId);
+
     const agora = new Date();
 
     await repositorio.registrar(banco, evento);
 
-    await repositorio.buscarPendentes(banco, {
+    await repositorio.buscarPendentes(executorEvento, {
       agora,
       duracaoReservaMs: 60_000,
     });
@@ -199,7 +238,7 @@ describe('repositório da Outbox', () => {
 
     expect(segundaPublicacao).toBe(false);
 
-    const pendentes = await repositorio.buscarPendentes(banco, {
+    const pendentes = await repositorio.buscarPendentes(executorEvento, {
       agora: new Date(agora.getTime() + 120_000),
     });
 
@@ -207,3 +246,247 @@ describe('repositório da Outbox', () => {
   });
 });
 
+describe('recuperação do publicador da Outbox', () => {
+  test('reenvia evento ao SQS real após falha na marcação de publicado', async () => {
+    const evento = criarEvento();
+    const executorEvento = criarExecutorIsolado(evento.aggregateId);
+    const cliente = criarClienteSqs();
+
+    let urlFila: string | undefined;
+
+    try {
+      const fila = await cliente.send(
+        new CreateQueueCommand({
+          QueueName: `outbox-recuperacao-${randomUUID()}.fifo`,
+          Attributes: {
+            FifoQueue: 'true',
+            ContentBasedDeduplication: 'false',
+          },
+        }),
+      );
+
+      if (!fila.QueueUrl) {
+        throw new Error('Não foi possível criar a fila temporária.');
+      }
+
+      urlFila = fila.QueueUrl;
+
+      await repositorio.registrar(banco, evento);
+
+      const instanteInicial = new Date();
+      const instanteRecuperacao = new Date(
+        instanteInicial.getTime() + 31_000,
+      );
+
+      type Executor = Parameters<
+        typeof repositorio.buscarPendentes
+      >[0];
+
+      type Opcoes = NonNullable<
+        Parameters<typeof repositorio.buscarPendentes>[1]
+      >;
+
+      let chamadasBusca = 0;
+      let falhouMarcacao = false;
+
+      const repositorioComFalha = {
+        buscarPendentes: (
+          _executor: Executor,
+          opcoes?: Opcoes,
+        ) => {
+          const agora =
+            chamadasBusca++ === 0
+              ? instanteInicial
+              : instanteRecuperacao;
+
+          return repositorio.buscarPendentes(executorEvento, {
+            ...opcoes,
+            agora,
+          });
+        },
+
+        marcarPublicado: async (
+          executor: Executor,
+          eventoId: string,
+          publicadoEm?: Date,
+        ) => {
+          if (!falhouMarcacao) {
+            falhouMarcacao = true;
+
+            throw new Error(
+              'Falha simulada após aceitação do envio pelo SQS.',
+            );
+          }
+
+          return repositorio.marcarPublicado(
+            executor,
+            eventoId,
+            publicadoEm,
+          );
+        },
+
+        registrarFalha: (
+          executor: Executor,
+          eventoId: string,
+          tentarNovamenteEm: Date,
+        ) =>
+          repositorio.registrarFalha(
+            executor,
+            eventoId,
+            tentarNovamenteEm,
+          ),
+      };
+
+      const comandosEnviados: SendMessageCommand[] = [];
+
+      const enviador = {
+        enviar: async (comando: SendMessageCommand) => {
+          comandosEnviados.push(comando);
+          return cliente.send(comando);
+        },
+      };
+
+      const publicador = new PublicadorOutbox(
+        repositorioComFalha,
+        enviador,
+        urlFila,
+        {
+          duracaoReservaMs: 30_000,
+        },
+      );
+
+      let erroPublicacao: unknown;
+
+      try {
+        await publicador.publicarPendentes(banco);
+      } catch (erro) {
+        erroPublicacao = erro;
+      }
+
+      expect(erroPublicacao).toBeInstanceOf(Error);
+      expect((erroPublicacao as Error).message).toBe(
+        'Falha simulada após aceitação do envio pelo SQS.',
+      );
+
+      const estadoAposFalha = await banco.unsafe<{
+        attempts: number;
+        next_attempt_at: Date | null;
+        published_at: Date | null;
+      }>(
+        `SELECT attempts, next_attempt_at, published_at
+         FROM outbox_messages
+         WHERE id = $1`,
+        [evento.eventId],
+      );
+
+      expect(estadoAposFalha).toHaveLength(1);
+      expect(estadoAposFalha[0].attempts).toBe(1);
+      expect(estadoAposFalha[0].next_attempt_at).not.toBeNull();
+      expect(estadoAposFalha[0].published_at).toBeNull();
+
+      expect(comandosEnviados).toHaveLength(1);
+
+      // A reserva expira no relógio do PostgreSQL, sem espera real.
+      const resultadoRecuperacao =
+        await publicador.publicarPendentes(banco);
+
+      expect(resultadoRecuperacao.reservados).toBe(1);
+      expect(resultadoRecuperacao.publicados).toBe(1);
+      expect(resultadoRecuperacao.falhas).toBe(0);
+
+      expect(comandosEnviados).toHaveLength(2);
+
+      // As duas tentativas usam o mesmo identificador e conteúdo.
+      expect(
+        comandosEnviados[0].input.MessageDeduplicationId,
+      ).toBe(evento.eventId);
+
+      expect(
+        comandosEnviados[1].input.MessageDeduplicationId,
+      ).toBe(evento.eventId);
+
+      expect(
+        comandosEnviados[0].input.MessageBody,
+      ).toBe(comandosEnviados[1].input.MessageBody);
+
+      expect(
+        comandosEnviados[0].input.MessageGroupId,
+      ).toBe(evento.aggregateId);
+
+      expect(
+        comandosEnviados[1].input.MessageGroupId,
+      ).toBe(evento.aggregateId);
+
+      // Confirma que o SQS realmente disponibiliza a mensagem.
+      const recebimento = await cliente.send(
+        new ReceiveMessageCommand({
+          QueueUrl: urlFila,
+          MaxNumberOfMessages: 10,
+          MessageSystemAttributeNames: ['MessageGroupId'],
+          WaitTimeSeconds: 2,
+        }),
+      );
+
+      const mensagens = recebimento.Messages ?? [];
+
+      expect(mensagens).toHaveLength(1);
+
+      const mensagem = mensagens[0];
+
+      expect(mensagem.Body).toBe(
+        comandosEnviados[0].input.MessageBody,
+      );
+
+      expect(mensagem.Attributes?.MessageGroupId).toBe(evento.aggregateId);
+
+      expect(mensagem.ReceiptHandle).toBeDefined();
+
+      await cliente.send(
+        new DeleteMessageCommand({
+          QueueUrl: urlFila,
+          ReceiptHandle: mensagem.ReceiptHandle!,
+        }),
+      );
+
+      // Após consumir a mensagem, não deve existir uma duplicata.
+      const segundaRecepcao = await cliente.send(
+        new ReceiveMessageCommand({
+          QueueUrl: urlFila,
+          MaxNumberOfMessages: 10,
+          MessageSystemAttributeNames: ['MessageGroupId'],
+          WaitTimeSeconds: 2,
+        }),
+      );
+
+      expect(segundaRecepcao.Messages ?? []).toHaveLength(0);
+
+      const estadoFinal = await banco.unsafe<{
+        attempts: number;
+        published_at: Date | null;
+        next_attempt_at: Date | null;
+      }>(
+        `SELECT attempts, published_at, next_attempt_at
+         FROM outbox_messages
+         WHERE id = $1`,
+        [evento.eventId],
+      );
+
+      expect(estadoFinal).toHaveLength(1);
+      expect(estadoFinal[0].attempts).toBe(2);
+      expect(estadoFinal[0].published_at).not.toBeNull();
+      expect(estadoFinal[0].next_attempt_at).toBeNull();
+    } finally {
+      try {
+        if (urlFila) {
+          await cliente.send(
+            new DeleteQueueCommand({
+              QueueUrl: urlFila,
+            }),
+          );
+        }
+      } finally {
+        cliente.destroy();
+      }
+    }
+  });
+});

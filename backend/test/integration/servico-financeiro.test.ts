@@ -20,6 +20,7 @@ import {
   GetQueueAttributesCommand,
   SendMessageCommand,
   SQSClient,
+  ReceiveMessageCommand,
 } from '@aws-sdk/client-sqs';
 import { ServicoConsumidorSqs } from '../../src/infrastructure/messaging/servico-consumidor-sqs.js';
 
@@ -149,7 +150,12 @@ describe('serviço financeiro — integração com PostgreSQL', () => {
     expect(carteiras[0].version).toBe(1);
 
     const lancamentos = await banco.unsafe<
-      { direction: string; amount: string; balance_before: string; balance_after: string }[]
+      {
+        direction: string;
+        amount: string;
+        balance_before: string;
+        balance_after: string;
+      }[]
     >(
       `SELECT direction, amount::text, balance_before::text, balance_after::text
        FROM wallet_ledger_entries
@@ -209,7 +215,12 @@ describe('serviço financeiro — integração com PostgreSQL', () => {
     });
 
     const lancamentos = await banco.unsafe<
-      { direction: string; amount: string; balance_before: string; balance_after: string }[]
+      {
+        direction: string;
+        amount: string;
+        balance_before: string;
+        balance_after: string;
+      }[]
     >(
       `SELECT direction, amount::text, balance_before::text, balance_after::text
        FROM wallet_ledger_entries
@@ -305,10 +316,7 @@ describe('serviço financeiro — integração com PostgreSQL', () => {
       aposta,
     );
 
-    const replay = await servico.processarAposta(
-      'chave-idempotente',
-      aposta,
-    );
+    const replay = await servico.processarAposta('chave-idempotente', aposta);
 
     expect(primeiraResposta.status).toBe('PROCESSED');
 
@@ -323,7 +331,9 @@ describe('serviço financeiro — integração com PostgreSQL', () => {
       httpStatus: 200,
     });
 
-    const carteiras = await banco.unsafe<{ balance: string; version: number }[]>(
+    const carteiras = await banco.unsafe<
+      { balance: string; version: number }[]
+    >(
       `SELECT balance::text, version
        FROM wallets
        WHERE id = $1`,
@@ -360,13 +370,12 @@ describe('serviço financeiro — integração com PostgreSQL', () => {
     };
 
     await expect(
-      servico.processarAposta(
-        'chave-payload-diferente',
-        apostaAlterada,
-      ),
+      servico.processarAposta('chave-payload-diferente', apostaAlterada),
     ).rejects.toBeInstanceOf(ConflictException);
 
-    const carteiras = await banco.unsafe<{ balance: string; version: number }[]>(
+    const carteiras = await banco.unsafe<
+      { balance: string; version: number }[]
+    >(
       `SELECT balance::text, version
        FROM wallets
        WHERE id = $1`,
@@ -447,9 +456,7 @@ describe('concorrência financeira — PostgreSQL', () => {
       total_debitado: '80.00',
     });
 
-    const transacoes = await banco.unsafe<
-      { status: string; total: number }[]
-    >(
+    const transacoes = await banco.unsafe<{ status: string; total: number }[]>(
       `SELECT status, COUNT(*)::int AS total
        FROM wager_transactions
        WHERE wallet_id = $1
@@ -485,9 +492,7 @@ describe('idempotência concorrente — PostgreSQL', () => {
     const chave = 'mesma-chave-50-requisicoes';
 
     const resultados = await Promise.all(
-      Array.from({ length: 50 }, () =>
-        servico.processarAposta(chave, aposta),
-      ),
+      Array.from({ length: 50 }, () => servico.processarAposta(chave, aposta)),
     );
 
     expect(resultados).toHaveLength(50);
@@ -565,8 +570,14 @@ describe('idempotência concorrente — PostgreSQL', () => {
     const carteiraB = await criarCarteira('200.00');
 
     const [resultadoA, resultadoB] = await Promise.all([
-      servico.processarAposta('carteira-isolada-a', dadosAposta(carteiraA, '30.00')),
-      servico.processarAposta('carteira-isolada-b', dadosAposta(carteiraB, '45.00')),
+      servico.processarAposta(
+        'carteira-isolada-a',
+        dadosAposta(carteiraA, '30.00'),
+      ),
+      servico.processarAposta(
+        'carteira-isolada-b',
+        dadosAposta(carteiraB, '45.00'),
+      ),
     ]);
 
     expect(resultadoA.status).toBe('PROCESSED');
@@ -593,8 +604,16 @@ describe('idempotência concorrente — PostgreSQL', () => {
     expect(lancamentos).toHaveLength(2);
     expect(lancamentos).toEqual(
       expect.arrayContaining([
-        expect.objectContaining({ wallet_id: carteiraA.id, total: 1, valor: '30.00' }),
-        expect.objectContaining({ wallet_id: carteiraB.id, total: 1, valor: '45.00' }),
+        expect.objectContaining({
+          wallet_id: carteiraA.id,
+          total: 1,
+          valor: '30.00',
+        }),
+        expect.objectContaining({
+          wallet_id: carteiraB.id,
+          total: 1,
+          valor: '45.00',
+        }),
       ]),
     );
   });
@@ -616,9 +635,15 @@ describe('idempotência concorrente — PostgreSQL', () => {
     );
 
     expect(resultados).toHaveLength(50);
-    expect(resultados.filter((resultado) => !resultado.idempotentReplay)).toHaveLength(1);
-    expect(resultados.filter((resultado) => resultado.idempotentReplay)).toHaveLength(49);
-    expect(new Set(resultados.map((resultado) => resultado.transactionId)).size).toBe(1);
+    expect(
+      resultados.filter((resultado) => !resultado.idempotentReplay),
+    ).toHaveLength(1);
+    expect(
+      resultados.filter((resultado) => resultado.idempotentReplay),
+    ).toHaveLength(49);
+    expect(
+      new Set(resultados.map((resultado) => resultado.transactionId)).size,
+    ).toBe(1);
 
     const saldo = await servico.consultarCarteira(carteira.id);
     expect(saldo.balance.amount).toBe('75.00');
@@ -688,14 +713,9 @@ describe('consultas financeiras — PostgreSQL', () => {
     expect(segundaPagina.items).toHaveLength(1);
     expect(segundaPagina.nextCursor).toBeNull();
 
-    expect(primeiraPagina.items[0].id).not.toBe(
-      segundaPagina.items[0].id,
-    );
+    expect(primeiraPagina.items[0].id).not.toBe(segundaPagina.items[0].id);
 
-    const ids = [
-      primeiraPagina.items[0].id,
-      segundaPagina.items[0].id,
-    ];
+    const ids = [primeiraPagina.items[0].id, segundaPagina.items[0].id];
 
     const idsBanco = await banco.unsafe<{ total: number }[]>(
       `SELECT COUNT(*)::int AS total
@@ -729,9 +749,7 @@ describe('consultas financeiras — PostgreSQL', () => {
       aposta,
     );
 
-    const porId = await servico.consultarTransacao(
-      resultado.transactionId,
-    );
+    const porId = await servico.consultarTransacao(resultado.transactionId);
 
     const porProvedor = await servico.consultarTransacaoPorProvedor(
       aposta.providerId,
@@ -839,7 +857,6 @@ describe('reconciliação financeira — PostgreSQL', () => {
       /wallet_reconciliations_total\{result="divergent"\} [1-9]\d*/,
     );
   });
-
 });
 
 describe('reversões financeiras — PostgreSQL', () => {
@@ -847,20 +864,13 @@ describe('reversões financeiras — PostgreSQL', () => {
     const carteira = await criarCarteira('100.00');
     const aposta = dadosAposta(carteira, '25.00');
 
-    const bet = await servico.processarAposta(
-      'refund-bet-original',
-      aposta,
-    );
+    const bet = await servico.processarAposta('refund-bet-original', aposta);
 
-    const refund = await servico.processarAposta(
-      'refund-bet-reversao',
-      {
-        ...dadosAposta(carteira, '25.00'),
-        kind: TipoAposta.Reembolso,
-        referenceExternalTransactionId:
-          aposta.externalTransactionId,
-      },
-    );
+    const refund = await servico.processarAposta('refund-bet-reversao', {
+      ...dadosAposta(carteira, '25.00'),
+      kind: TipoAposta.Reembolso,
+      referenceExternalTransactionId: aposta.externalTransactionId,
+    });
 
     expect(bet.status).toBe('PROCESSED');
 
@@ -901,20 +911,13 @@ describe('reversões financeiras — PostgreSQL', () => {
       kind: TipoAposta.Ganho,
     };
 
-    const win = await servico.processarAposta(
-      'rollback-win-original',
-      ganho,
-    );
+    const win = await servico.processarAposta('rollback-win-original', ganho);
 
-    const rollback = await servico.processarAposta(
-      'rollback-win-reversao',
-      {
-        ...dadosAposta(carteira, '30.00'),
-        kind: TipoAposta.Estorno,
-        referenceExternalTransactionId:
-          ganho.externalTransactionId,
-      },
-    );
+    const rollback = await servico.processarAposta('rollback-win-reversao', {
+      ...dadosAposta(carteira, '30.00'),
+      kind: TipoAposta.Estorno,
+      referenceExternalTransactionId: ganho.externalTransactionId,
+    });
 
     expect(win).toMatchObject({
       status: 'PROCESSED',
@@ -935,9 +938,7 @@ describe('reversões financeiras — PostgreSQL', () => {
       [rollback.transactionId],
     );
 
-    expect([...lancamentos]).toEqual([
-      { direction: 'DEBIT', amount: '30.00' },
-    ]);
+    expect([...lancamentos]).toEqual([{ direction: 'DEBIT', amount: '30.00' }]);
   });
 
   test('rejeita REFUND quando a referência não é uma BET', async () => {
@@ -947,18 +948,14 @@ describe('reversões financeiras — PostgreSQL', () => {
       kind: TipoAposta.Ganho,
     };
 
-    await servico.processarAposta(
-      'refund-referencia-win-original',
-      ganho,
-    );
+    await servico.processarAposta('refund-referencia-win-original', ganho);
 
     const refund = await servico.processarAposta(
       'refund-referencia-win-invalida',
       {
         ...dadosAposta(carteira, '20.00'),
         kind: TipoAposta.Reembolso,
-        referenceExternalTransactionId:
-          ganho.externalTransactionId,
+        referenceExternalTransactionId: ganho.externalTransactionId,
       },
     );
 
@@ -982,20 +979,13 @@ describe('reversões financeiras — PostgreSQL', () => {
     const carteira = await criarCarteira('100.00');
     const aposta = dadosAposta(carteira, '25.00');
 
-    await servico.processarAposta(
-      'refund-valor-original',
-      aposta,
-    );
+    await servico.processarAposta('refund-valor-original', aposta);
 
-    const refund = await servico.processarAposta(
-      'refund-valor-diferente',
-      {
-        ...dadosAposta(carteira, '20.00'),
-        kind: TipoAposta.Reembolso,
-        referenceExternalTransactionId:
-          aposta.externalTransactionId,
-      },
-    );
+    const refund = await servico.processarAposta('refund-valor-diferente', {
+      ...dadosAposta(carteira, '20.00'),
+      kind: TipoAposta.Reembolso,
+      referenceExternalTransactionId: aposta.externalTransactionId,
+    });
 
     expect(refund).toMatchObject({
       status: 'REJECTED',
@@ -1008,30 +998,22 @@ describe('reversões financeiras — PostgreSQL', () => {
     const carteira = await criarCarteira('100.00');
     const aposta = dadosAposta(carteira, '25.00');
 
-    await servico.processarAposta(
-      'refund-duplicado-original',
-      aposta,
-    );
+    await servico.processarAposta('refund-duplicado-original', aposta);
 
     const primeira = await servico.processarAposta(
       'refund-duplicado-primeiro',
       {
         ...dadosAposta(carteira, '25.00'),
         kind: TipoAposta.Reembolso,
-        referenceExternalTransactionId:
-          aposta.externalTransactionId,
+        referenceExternalTransactionId: aposta.externalTransactionId,
       },
     );
 
-    const segunda = await servico.processarAposta(
-      'refund-duplicado-segundo',
-      {
-        ...dadosAposta(carteira, '25.00'),
-        kind: TipoAposta.Reembolso,
-        referenceExternalTransactionId:
-          aposta.externalTransactionId,
-      },
-    );
+    const segunda = await servico.processarAposta('refund-duplicado-segundo', {
+      ...dadosAposta(carteira, '25.00'),
+      kind: TipoAposta.Reembolso,
+      referenceExternalTransactionId: aposta.externalTransactionId,
+    });
 
     expect(primeira.status).toBe('PROCESSED');
 
@@ -1157,19 +1139,13 @@ describe('reversões financeiras — PostgreSQL', () => {
     const carteira = await criarCarteira('100.00');
     const aposta = dadosAposta(carteira, '25.00');
 
-    const bet = await servico.processarAposta(
-      'rollback-bet-original',
-      aposta,
-    );
+    const bet = await servico.processarAposta('rollback-bet-original', aposta);
 
-    const rollback = await servico.processarAposta(
-      'rollback-bet-reversao',
-      {
-        ...dadosAposta(carteira, '25.00'),
-        kind: TipoAposta.Estorno,
-        referenceExternalTransactionId: aposta.externalTransactionId,
-      },
-    );
+    const rollback = await servico.processarAposta('rollback-bet-reversao', {
+      ...dadosAposta(carteira, '25.00'),
+      kind: TipoAposta.Estorno,
+      referenceExternalTransactionId: aposta.externalTransactionId,
+    });
 
     expect(bet).toMatchObject({
       status: 'PROCESSED',
@@ -1313,28 +1289,19 @@ describe('reversões financeiras — PostgreSQL', () => {
     const carteira = await criarCarteira('100.00');
     const aposta = dadosAposta(carteira, '25.00');
 
-    await servico.processarAposta(
-      'refund-concorrente-original',
-      aposta,
-    );
+    await servico.processarAposta('refund-concorrente-original', aposta);
 
     const resultados = await Promise.all([
-      servico.processarAposta(
-        'refund-concorrente-um',
-        {
-          ...dadosAposta(carteira, '25.00'),
-          kind: TipoAposta.Reembolso,
-          referenceExternalTransactionId: aposta.externalTransactionId,
-        },
-      ),
-      servico.processarAposta(
-        'refund-concorrente-dois',
-        {
-          ...dadosAposta(carteira, '25.00'),
-          kind: TipoAposta.Reembolso,
-          referenceExternalTransactionId: aposta.externalTransactionId,
-        },
-      ),
+      servico.processarAposta('refund-concorrente-um', {
+        ...dadosAposta(carteira, '25.00'),
+        kind: TipoAposta.Reembolso,
+        referenceExternalTransactionId: aposta.externalTransactionId,
+      }),
+      servico.processarAposta('refund-concorrente-dois', {
+        ...dadosAposta(carteira, '25.00'),
+        kind: TipoAposta.Reembolso,
+        referenceExternalTransactionId: aposta.externalTransactionId,
+      }),
     ]);
 
     expect(
@@ -1522,12 +1489,7 @@ describe('Inbox — integração com PostgreSQL', () => {
     };
 
     await expect(
-      servico.processarAposta(
-        'inbox-rollback',
-        aposta,
-        undefined,
-        inbox,
-      ),
+      servico.processarAposta('inbox-rollback', aposta, undefined, inbox),
     ).rejects.toThrow();
 
     const mensagens = await banco.unsafe<{ total: number }[]>(
@@ -1556,8 +1518,7 @@ describe('consumidor SQS — integração com MiniStack e PostgreSQL', () => {
       },
     });
 
-    const nomeFila =
-      `wager-consumer-test-${randomUUID().replaceAll('-', '')}.fifo`;
+    const nomeFila = `wager-consumer-test-${randomUUID().replaceAll('-', '')}.fifo`;
 
     let urlFila: string | undefined;
     let consumidor: ServicoConsumidorSqs | undefined;
@@ -1601,7 +1562,7 @@ describe('consumidor SQS — integração com MiniStack e PostgreSQL', () => {
 
       expect(envio.MessageId).toBeTruthy();
 
-      consumidor = new ServicoConsumidorSqs(servico,new MetricasService());
+      consumidor = new ServicoConsumidorSqs(servico, new MetricasService());
 
       await consumidor.consumirMensagens();
 
@@ -1684,4 +1645,175 @@ describe('consumidor SQS — integração com MiniStack e PostgreSQL', () => {
       cliente.destroy();
     }
   });
+
+  test('não confirma mensagem inválida e permite seu redirecionamento para a DLQ', async () => {
+    const cliente = new SQSClient({
+      endpoint: process.env.AWS_ENDPOINT ?? 'http://localhost:4566',
+      region: process.env.AWS_REGION ?? 'us-east-1',
+      credentials: {
+        accessKeyId: process.env.AWS_ACCESS_KEY_ID ?? 'test',
+        secretAccessKey: process.env.AWS_SECRET_ACCESS_KEY ?? 'test',
+      },
+    });
+
+    const sufixo = randomUUID().replaceAll('-', '');
+    const nomeDlq = `wager-dlq-test-${sufixo}.fifo`;
+    const nomeFila = `wager-retry-test-${sufixo}.fifo`;
+
+    let urlDlq: string | undefined;
+    let urlFila: string | undefined;
+    let consumidor: ServicoConsumidorSqs | undefined;
+    const urlAnterior = process.env.AWS_TRANSACTIONS_QUEUE_URL;
+    const esperaAnterior = process.env.SQS_WAIT_TIME_SECONDS;
+    const visibilidadeAnterior = process.env.SQS_VISIBILITY_TIMEOUT_SECONDS;
+
+    try {
+      const respostaDlq = await cliente.send(
+        new CreateQueueCommand({
+          QueueName: nomeDlq,
+          Attributes: {
+            FifoQueue: 'true',
+            ContentBasedDeduplication: 'false',
+          },
+        }),
+      );
+
+      urlDlq = respostaDlq.QueueUrl;
+
+      if (!urlDlq) {
+        throw new Error('O MiniStack não retornou a URL da DLQ.');
+      }
+
+      const atributosDlq = await cliente.send(
+        new GetQueueAttributesCommand({
+          QueueUrl: urlDlq,
+          AttributeNames: ['QueueArn'],
+        }),
+      );
+
+      const arnDlq = atributosDlq.Attributes?.QueueArn;
+
+      if (!arnDlq) {
+        throw new Error('Não foi possível obter o ARN da DLQ.');
+      }
+
+      const respostaFila = await cliente.send(
+        new CreateQueueCommand({
+          QueueName: nomeFila,
+          Attributes: {
+            FifoQueue: 'true',
+            ContentBasedDeduplication: 'false',
+            VisibilityTimeout: '1',
+            RedrivePolicy: JSON.stringify({
+              deadLetterTargetArn: arnDlq,
+              maxReceiveCount: '5',
+            }),
+          },
+        }),
+      );
+
+      urlFila = respostaFila.QueueUrl;
+
+      if (!urlFila) {
+        throw new Error('O MiniStack não retornou a URL da fila.');
+      }
+
+      process.env.AWS_TRANSACTIONS_QUEUE_URL = urlFila;
+
+      // Configura tempos reduzidos exclusivamente para este teste.
+      process.env.SQS_WAIT_TIME_SECONDS = '0';
+      process.env.SQS_VISIBILITY_TIMEOUT_SECONDS = '1';
+
+      await cliente.send(
+        new SendMessageCommand({
+          QueueUrl: urlFila,
+          MessageBody: '{json-invalido',
+          MessageGroupId: 'grupo-dlq',
+          MessageDeduplicationId: randomUUID(),
+        }),
+      );
+
+      consumidor = new ServicoConsumidorSqs(servico, metricas);
+
+      // Cada recebimento falha e deixa a mensagem sem confirmação.
+      for (let tentativa = 1; tentativa <= 6; tentativa++) {
+        await consumidor.consumirMensagens();
+
+        await new Promise((resolve) => setTimeout(resolve, 1100));
+      }
+
+      let quantidadeNaDlq = 0;
+
+      // Aguarda o redirecionamento assíncrono para a DLQ.
+      for (let tentativa = 0; tentativa < 10; tentativa++) {
+        const atributos = await cliente.send(
+          new GetQueueAttributesCommand({
+            QueueUrl: urlDlq,
+            AttributeNames: ['ApproximateNumberOfMessages'],
+          }),
+        );
+
+        quantidadeNaDlq = Number(
+          atributos.Attributes?.ApproximateNumberOfMessages ?? 0,
+        );
+
+        if (quantidadeNaDlq > 0) {
+          break;
+        }
+
+        await new Promise((resolve) => setTimeout(resolve, 250));
+      }
+
+      expect(quantidadeNaDlq).toBe(1);
+
+      const mensagensDlq = await cliente.send(
+        new ReceiveMessageCommand({
+          QueueUrl: urlDlq,
+          MaxNumberOfMessages: 1,
+          WaitTimeSeconds: 2,
+        }),
+      );
+
+      expect(mensagensDlq.Messages).toHaveLength(1);
+      expect(mensagensDlq.Messages?.[0].Body).toBe('{json-invalido');
+    } finally {
+      try {
+        if (consumidor) {
+          await consumidor.onModuleDestroy();
+        }
+      } finally {
+        try {
+          if (urlFila) {
+            await cliente.send(new DeleteQueueCommand({ QueueUrl: urlFila }));
+          }
+        } finally {
+          try {
+            if (urlDlq) {
+              await cliente.send(new DeleteQueueCommand({ QueueUrl: urlDlq }));
+            }
+          } finally {
+            if (urlAnterior === undefined) {
+              delete process.env.AWS_TRANSACTIONS_QUEUE_URL;
+            } else {
+              process.env.AWS_TRANSACTIONS_QUEUE_URL = urlAnterior;
+            }
+
+            if (esperaAnterior === undefined) {
+              delete process.env.SQS_WAIT_TIME_SECONDS;
+            } else {
+              process.env.SQS_WAIT_TIME_SECONDS = esperaAnterior;
+            }
+
+            if (visibilidadeAnterior === undefined) {
+              delete process.env.SQS_VISIBILITY_TIMEOUT_SECONDS;
+            } else {
+              process.env.SQS_VISIBILITY_TIMEOUT_SECONDS = visibilidadeAnterior;
+            }
+
+            cliente.destroy();
+          }
+        }
+      }
+    }
+  }, 20_000);
 });

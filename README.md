@@ -62,6 +62,36 @@ if (-not (Test-Path .env)) {
 
 Confira as configurações antes de iniciar a aplicação.
 
+#### Banco de dados
+
+As variáveis de conexão com o PostgreSQL devem corresponder à configuração da infraestrutura local.
+
+A variável `DATABASE_URL_TEST` deve apontar para o banco exclusivo de testes, `app_test`.
+
+#### Cliente SQS
+
+O cliente SQS utiliza as seguintes variáveis:
+
+| Variável | Finalidade |
+|---|---|
+| `AWS_ENDPOINT` | Endpoint do serviço SQS. No ambiente local, utiliza o MiniStack. |
+| `AWS_REGION` | Região AWS utilizada pelo cliente. |
+| `AWS_ACCESS_KEY_ID` | Identificador da credencial de acesso. |
+| `AWS_SECRET_ACCESS_KEY` | Chave secreta da credencial de acesso. |
+
+#### Filas e consumo de mensagens
+
+| Variável | Obrigatória | Padrão | Finalidade |
+|---|---|---|---|
+| `AWS_TRANSACTIONS_QUEUE_URL` | Não | Descoberta automática | URL da fila `wager-transactions.fifo`, utilizada pelo consumidor de transações. |
+| `AWS_EVENTS_QUEUE_URL` | Não | Descoberta automática | URL da fila `wager-events.fifo`, utilizada pela publicação de eventos da Outbox. |
+| `SQS_WAIT_TIME_SECONDS` | Não | `5` | Tempo de espera da recepção de mensagens, em segundos. |
+| `SQS_VISIBILITY_TIMEOUT_SECONDS` | Não | `120` | Tempo de invisibilidade da mensagem após sua recepção, em segundos. |
+
+As variáveis `AWS_TRANSACTIONS_QUEUE_URL` e `AWS_EVENTS_QUEUE_URL` são opcionais. Quando não são informadas, a aplicação consulta o SQS para resolver as URLs pelos nomes das filas.
+
+Isso permite utilizar a configuração local sem precisar informar manualmente as URLs, desde que as filas tenham sido criadas.
+
 ### 4. Aplicar as migrações
 
 ```powershell
@@ -200,9 +230,7 @@ projeto_JungleGaming/
 └── ARCHITECTURE.md
 ```
 
-## Estado e validações pendentes
-
-A implementação possui testes unitários, de integração e E2E automatizados. A compilação e o lint também foram executados.
+## Validação manual
 
 Validação manual HTTP realizada em 02/12/2026:
 
@@ -212,12 +240,6 @@ Validação manual HTTP realizada em 02/12/2026:
 - Consulta da carteira: saldo persistido de R$ 80,00 e versão 2.
 - Consulta do ledger: um crédito inicial de R$ 100,00 e um débito de R$ 20,00.
 - Consulta da transação: status PROCESSED e saldo observado de R$ 80,00.
-
-Permanecem pendentes:
-
-- Revisão final dos requisitos do desafio.
-- Revisão dos avisos do lint e de pequenos pontos de limpeza dos testes.
-- Revisão final das instruções de execução e configuração.
 
 ## Decisões de arquitetura
 

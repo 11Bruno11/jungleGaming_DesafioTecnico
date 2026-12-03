@@ -2,17 +2,11 @@ import {
   CreateQueueCommand,
   GetQueueAttributesCommand,
   SetQueueAttributesCommand,
-  SQSClient,
 } from '@aws-sdk/client-sqs';
 
-const client = new SQSClient({
-  endpoint: process.env.AWS_ENDPOINT ?? 'http://localhost:4566',
-  region: process.env.AWS_REGION ?? 'us-east-1',
-  credentials: {
-    accessKeyId: process.env.AWS_ACCESS_KEY_ID ?? 'test',
-    secretAccessKey: process.env.AWS_SECRET_ACCESS_KEY ?? 'test',
-  },
-});
+import { criarClienteSqs } from './cliente-sqs.js';
+
+const client = criarClienteSqs();
 
 async function criarFila(
   nome: string,

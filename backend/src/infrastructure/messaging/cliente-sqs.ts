@@ -1,8 +1,7 @@
 import { SQSClient } from '@aws-sdk/client-sqs';
 
-// Mesmas variáveis usadas pelo create-queues.ts e pelos testes de SQS.
-// Quando o caso de uso e os consumidores estiverem prontos, o código pode
-// migrar para esta fábrica.
+// Centraliza a configuração do cliente SQS utilizado pela aplicação,
+// pelos consumidores, pela publicação da Outbox e pelas verificações de saúde.
 export function criarClienteSqs(): SQSClient {
   return new SQSClient({
     endpoint: process.env.AWS_ENDPOINT ?? 'http://localhost:4566',

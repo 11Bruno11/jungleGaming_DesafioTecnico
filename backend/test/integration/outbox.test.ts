@@ -40,14 +40,14 @@ const banco = new SQL(databaseUrl);
 const repositorio = new RepositorioOutbox();
 const eventosCriados: string[] = [];
 
-function criarEvento(): WalletBalanceChanged {
+function criarEvento(aggregateId = randomUUID()): WalletBalanceChanged {
   const eventId = randomUUID();
 
   eventosCriados.push(eventId);
 
   return new WalletBalanceChanged({
     eventId,
-    aggregateId: randomUUID(),
+    aggregateId,
     correlationId: randomUUID(),
     occurredAt: new Date('2026-12-02T12:00:00.000Z'),
     data: {
@@ -62,7 +62,10 @@ function criarEvento(): WalletBalanceChanged {
   });
 }
 
-function criarExecutorIsolado(aggregateId: string) {
+function criarExecutorIsolado(
+  aggregateId: string,
+  conexao: SQL = banco,
+) {
   return {
     unsafe<T = Record<string, unknown>>(
       consulta: string,
@@ -74,16 +77,17 @@ function criarExecutorIsolado(aggregateId: string) {
           'WHERE published_at IS NULL AND aggregate_id = $4',
         );
 
-        return banco.unsafe<T>(
+        return conexao.unsafe<T>(
           consultaIsolada,
           [...parametros, aggregateId],
         );
       }
 
-      return banco.unsafe<T>(consulta, parametros);
+      return conexao.unsafe<T>(consulta, parametros);
     },
   };
 }
+
 afterEach(async () => {
   if (eventosCriados.length > 0) {
     await banco.unsafe(
@@ -243,6 +247,69 @@ describe('repositório da Outbox', () => {
     });
 
     expect(pendentes).toHaveLength(0);
+  });
+
+  test('duas conexões concorrentes reservam eventos sem sobreposição', async () => {
+    const aggregateId = randomUUID();
+
+    const eventos = Array.from(
+      { length: 4 },
+      () => criarEvento(aggregateId),
+    );
+
+    const conexaoUm = new SQL(databaseUrl);
+    const conexaoDois = new SQL(databaseUrl);
+
+    try {
+      for (const evento of eventos) {
+        await repositorio.registrar(banco, evento);
+      }
+
+      const repositorioUm = criarExecutorIsolado(
+        aggregateId,
+        conexaoUm,
+      );
+
+      const repositorioDois = criarExecutorIsolado(
+        aggregateId,
+        conexaoDois,
+      );
+
+      const agora = new Date();
+
+      const [reservaUm, reservaDois] = await Promise.all([
+        repositorio.buscarPendentes(repositorioUm, {
+          agora,
+          limite: 2,
+          duracaoReservaMs: 60_000,
+        }),
+        repositorio.buscarPendentes(repositorioDois, {
+          agora,
+          limite: 2,
+          duracaoReservaMs: 60_000,
+        }),
+      ]);
+
+      const idsUm = reservaUm.map((evento) => evento.id);
+      const idsDois = reservaDois.map((evento) => evento.id);
+
+      expect(reservaUm).toHaveLength(2);
+      expect(reservaDois).toHaveLength(2);
+
+      expect(new Set(idsUm).size).toBe(2);
+      expect(new Set(idsDois).size).toBe(2);
+
+      expect(idsUm.filter((id) => idsDois.includes(id))).toHaveLength(0);
+
+      expect([...idsUm, ...idsDois].sort()).toEqual(
+        eventos.map((evento) => evento.eventId).sort(),
+      );
+    } finally {
+      await Promise.all([
+        conexaoUm.close(),
+        conexaoDois.close(),
+      ]);
+    }
   });
 });
 

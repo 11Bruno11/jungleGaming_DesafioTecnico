@@ -16,6 +16,7 @@ import { MetricasService } from '../../src/infrastructure/observabilidade/metric
 import { TipoAposta } from '../../src/domain/transacao-aposta.js';
 import {
   CreateQueueCommand,
+  DeleteMessageCommand,
   DeleteQueueCommand,
   GetQueueAttributesCommand,
   SendMessageCommand,
@@ -1221,6 +1222,111 @@ describe('reversões financeiras — PostgreSQL', () => {
     expect(lancamentos[0].total).toBe(1);
   });
 
+  test('duas instâncias reprocessam a mesma referência sem duplicar o crédito', async () => {
+    const carteira = await criarCarteira('100.00');
+    const externalReferenceId = randomUUID();
+
+    const dadosReembolso = {
+      ...dadosAposta(carteira, '25.00'),
+      kind: TipoAposta.Reembolso,
+      referenceExternalTransactionId: externalReferenceId,
+    };
+
+    const refund = await servico.processarAposta(
+      'refund-duas-instancias',
+      dadosReembolso,
+    );
+
+    expect(refund.status).toBe('PENDING_REFERENCE');
+
+    const apostaOriginal = {
+      ...dadosAposta(carteira, '25.00'),
+      externalTransactionId: externalReferenceId,
+    };
+
+    const aposta = await servico.processarAposta(
+      'refund-duas-instancias-original',
+      apostaOriginal,
+    );
+
+    expect(aposta.status).toBe('PROCESSED');
+
+    await banco.unsafe(
+      `UPDATE wager_transactions
+      SET next_attempt_at = now()
+      WHERE id = $1`,
+      [refund.transactionId],
+    );
+
+    const ormConcorrente = await MikroORM.init({
+      driver: PostgreSqlDriver,
+      clientUrl: databaseUrl,
+      entities: [],
+      discovery: {
+        warnWhenNoEntities: false,
+      },
+    });
+
+    try {
+      const servicoConcorrente = new ServicoFinanceiro(
+        ormConcorrente,
+        new MetricasService(),
+      );
+
+      const [resultadoUm, resultadoDois] = await Promise.all([
+        servico.reprocessarReferenciasPendentes(),
+        servicoConcorrente.reprocessarReferenciasPendentes(),
+      ]);
+
+      expect(
+        resultadoUm.processadas + resultadoDois.processadas,
+      ).toBe(1);
+
+      expect(
+        resultadoUm.rejeitadas + resultadoDois.rejeitadas,
+      ).toBe(0);
+
+      const transacoes = await banco.unsafe<
+        {
+          status: string;
+          reference_transaction_id: string | null;
+          observed_balance: string;
+        }[]
+      >(
+        `SELECT status, reference_transaction_id,
+                observed_balance::text
+        FROM wager_transactions
+        WHERE id = $1`,
+        [refund.transactionId],
+      );
+
+      expect(transacoes).toHaveLength(1);
+      expect(transacoes[0].status).toBe('PROCESSED');
+      expect(transacoes[0].reference_transaction_id).toBeTruthy();
+      expect(transacoes[0].observed_balance).toBe('100.00');
+
+      const lancamentos = await banco.unsafe<
+        { total: number; total_creditado: string }[]
+      >(
+        `SELECT COUNT(*)::int AS total,
+                COALESCE(SUM(amount), 0)::text AS total_creditado
+        FROM wallet_ledger_entries
+        WHERE transaction_id = $1
+        AND direction = 'CREDIT'`,
+        [refund.transactionId],
+      );
+
+      expect(lancamentos[0].total).toBe(1);
+      expect(lancamentos[0].total_creditado).toBe('25.00');
+
+      const carteiraFinal = await servico.consultarCarteira(carteira.id);
+
+      expect(carteiraFinal.balance.amount).toBe('100.00');
+    } finally {
+      await ormConcorrente.close(true);
+    }
+  });
+
   test('processa ROLLBACK de BET e devolve o valor debitado', async () => {
     const carteira = await criarCarteira('100.00');
     const aposta = dadosAposta(carteira, '25.00');
@@ -1902,4 +2008,233 @@ describe('consumidor SQS — integração com MiniStack e PostgreSQL', () => {
       }
     }
   }, 20_000);
+
+  test('reentrega após falha no DeleteMessage não duplica o débito', async () => {
+    const cliente = new SQSClient({
+      endpoint: process.env.AWS_ENDPOINT ?? 'http://localhost:4566',
+      region: process.env.AWS_REGION ?? 'us-east-1',
+      credentials: {
+        accessKeyId: process.env.AWS_ACCESS_KEY_ID ?? 'test',
+        secretAccessKey: process.env.AWS_SECRET_ACCESS_KEY ?? 'test',
+      },
+    });
+
+    const nomeFila = `wager-redelivery-test-${randomUUID().replaceAll('-', '')}.fifo`;
+
+    let urlFila: string | undefined;
+    let consumidor: ServicoConsumidorSqs | undefined;
+
+    const urlAnterior = process.env.AWS_TRANSACTIONS_QUEUE_URL;
+    const esperaAnterior = process.env.SQS_WAIT_TIME_SECONDS;
+    const visibilidadeAnterior = process.env.SQS_VISIBILITY_TIMEOUT_SECONDS;
+
+    let falhaConfirmacaoInjetada = false;
+    let tentativasConfirmacao = 0;
+
+    try {
+      const respostaFila = await cliente.send(
+        new CreateQueueCommand({
+          QueueName: nomeFila,
+          Attributes: {
+            FifoQueue: 'true',
+            ContentBasedDeduplication: 'false',
+            VisibilityTimeout: '1',
+          },
+        }),
+      );
+
+      urlFila = respostaFila.QueueUrl;
+
+      if (!urlFila) {
+        throw new Error('O MiniStack não retornou a URL da fila.');
+      }
+
+      process.env.AWS_TRANSACTIONS_QUEUE_URL = urlFila;
+      process.env.SQS_WAIT_TIME_SECONDS = '0';
+      process.env.SQS_VISIBILITY_TIMEOUT_SECONDS = '1';
+
+      const carteira = await criarCarteira('100.00');
+      const aposta = dadosAposta(carteira, '30.00');
+
+      const envio = await cliente.send(
+        new SendMessageCommand({
+          QueueUrl: urlFila,
+          MessageBody: JSON.stringify({
+            ...aposta,
+            correlationId: 'correlation-redelivery-falha-ack',
+          }),
+          MessageGroupId: 'grupo-redelivery',
+          MessageDeduplicationId: randomUUID(),
+        }),
+      );
+
+      expect(envio.MessageId).toBeTruthy();
+
+      consumidor = new ServicoConsumidorSqs(
+        servico,
+        new MetricasService(),
+      );
+
+      // Intercepta somente a primeira confirmação.
+      // Recebimento e processamento continuam usando o MiniStack
+      // e o PostgreSQL reais.
+      const clienteConsumidor = (
+        consumidor as unknown as { cliente: SQSClient }
+      ).cliente;
+
+      const enviarOriginal = clienteConsumidor.send.bind(
+        clienteConsumidor,
+      );
+
+      Object.defineProperty(clienteConsumidor, 'send', {
+        configurable: true,
+        value: (comando: object, ...argumentos: unknown[]) => {
+          if (comando instanceof DeleteMessageCommand) {
+            tentativasConfirmacao++;
+
+            if (!falhaConfirmacaoInjetada) {
+              falhaConfirmacaoInjetada = true;
+
+              return Promise.reject(
+                new Error('Falha simulada após o commit financeiro.'),
+              );
+            }
+          }
+
+          return Reflect.apply(enviarOriginal, clienteConsumidor, [
+            comando,
+            ...argumentos,
+          ]);
+        },
+      });
+
+      // Primeira entrega: processa financeiramente, mas falha no ACK.
+      await consumidor.consumirMensagens();
+
+      expect(falhaConfirmacaoInjetada).toBe(true);
+      expect(tentativasConfirmacao).toBe(1);
+
+      const carteiraAposPrimeiraEntrega =
+        await servico.consultarCarteira(carteira.id);
+
+      expect(carteiraAposPrimeiraEntrega.balance.amount).toBe('70.00');
+
+      const inboxPrimeiraEntrega = await banco.unsafe<
+        { total: number; processadas: number }[]
+      >(
+        `SELECT
+           COUNT(*)::int AS total,
+           COUNT(processed_at)::int AS processadas
+         FROM inbox_messages
+         WHERE consumer_name = $1
+         AND message_id = $2`,
+        ['wager-transactions-v1', envio.MessageId],
+      );
+
+      expect(inboxPrimeiraEntrega[0].total).toBe(1);
+      expect(inboxPrimeiraEntrega[0].processadas).toBe(1);
+
+      // Aguarda a expiração da visibilidade para permitir a reentrega.
+      await new Promise((resolve) => setTimeout(resolve, 1200));
+
+      // Segunda entrega: a Inbox reconhece a mensagem já processada.
+      // A confirmação agora ocorre normalmente no MiniStack.
+      await consumidor.consumirMensagens();
+
+      expect(tentativasConfirmacao).toBe(2);
+
+      const carteiraFinal = await servico.consultarCarteira(carteira.id);
+
+      expect(carteiraFinal.balance.amount).toBe('70.00');
+
+      const transacoes = await banco.unsafe<{ id: string }[]>(
+        `SELECT id
+         FROM wager_transactions
+         WHERE external_transaction_id = $1`,
+        [aposta.externalTransactionId],
+      );
+
+      expect(transacoes).toHaveLength(1);
+
+      const lancamentos = await banco.unsafe<{ total: number }[]>(
+        `SELECT COUNT(*)::int AS total
+         FROM wallet_ledger_entries
+         WHERE transaction_id = $1
+         AND direction = 'DEBIT'`,
+        [transacoes[0].id],
+      );
+
+      expect(lancamentos[0].total).toBe(1);
+
+      const mensagensInbox = await banco.unsafe<
+        { total: number; processadas: number }[]
+      >(
+        `SELECT
+           COUNT(*)::int AS total,
+           COUNT(processed_at)::int AS processadas
+         FROM inbox_messages
+         WHERE consumer_name = $1
+         AND message_id = $2`,
+        ['wager-transactions-v1', envio.MessageId],
+      );
+
+      expect(mensagensInbox[0].total).toBe(1);
+      expect(mensagensInbox[0].processadas).toBe(1);
+
+      const atributosFila = await cliente.send(
+        new GetQueueAttributesCommand({
+          QueueUrl: urlFila,
+          AttributeNames: [
+            'ApproximateNumberOfMessages',
+            'ApproximateNumberOfMessagesNotVisible',
+          ],
+        }),
+      );
+
+      expect(
+        Number(atributosFila.Attributes?.ApproximateNumberOfMessages ?? 0),
+      ).toBe(0);
+
+      expect(
+        Number(
+          atributosFila.Attributes?.ApproximateNumberOfMessagesNotVisible ?? 0,
+        ),
+      ).toBe(0);
+    } finally {
+      try {
+        if (consumidor) {
+          await consumidor.onModuleDestroy();
+        }
+      } finally {
+        try {
+          if (urlFila) {
+            await cliente.send(
+              new DeleteQueueCommand({ QueueUrl: urlFila }),
+            );
+          }
+        } finally {
+          if (urlAnterior === undefined) {
+            delete process.env.AWS_TRANSACTIONS_QUEUE_URL;
+          } else {
+            process.env.AWS_TRANSACTIONS_QUEUE_URL = urlAnterior;
+          }
+
+          if (esperaAnterior === undefined) {
+            delete process.env.SQS_WAIT_TIME_SECONDS;
+          } else {
+            process.env.SQS_WAIT_TIME_SECONDS = esperaAnterior;
+          }
+
+          if (visibilidadeAnterior === undefined) {
+            delete process.env.SQS_VISIBILITY_TIMEOUT_SECONDS;
+          } else {
+            process.env.SQS_VISIBILITY_TIMEOUT_SECONDS =
+              visibilidadeAnterior;
+          }
+
+          cliente.destroy();
+        }
+      }
+    }
+  }, 15_000);
 });

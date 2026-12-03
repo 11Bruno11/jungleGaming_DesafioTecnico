@@ -563,3 +563,350 @@ describe('recuperação do publicador da Outbox', () => {
     }
   });
 });
+
+describe('concorrência entre publicadores independentes da Outbox', () => {
+  test('dois publicadores processam 100 eventos sem perda ou duplicação', async () => {
+    const aggregateId = randomUUID();
+
+    const eventos = Array.from(
+      { length: 100 },
+      () => criarEvento(aggregateId),
+    );
+
+    const conexaoUm = new SQL(databaseUrl);
+    const conexaoDois = new SQL(databaseUrl);
+
+    const clienteUm = criarClienteSqs();
+    const clienteDois = criarClienteSqs();
+
+    let urlFila: string | undefined;
+
+    try {
+      const fila = await clienteUm.send(
+        new CreateQueueCommand({
+          QueueName: `outbox-concorrencia-${randomUUID()}.fifo`,
+          Attributes: {
+            FifoQueue: 'true',
+            ContentBasedDeduplication: 'false',
+          },
+        }),
+      );
+
+      if (!fila.QueueUrl) {
+        throw new Error('Não foi possível criar a fila temporária.');
+      }
+
+      urlFila = fila.QueueUrl;
+
+      for (const evento of eventos) {
+        await repositorio.registrar(banco, evento);
+      }
+
+      const publicadorUm = new PublicadorOutbox(
+        new RepositorioOutbox(),
+        {
+          enviar: (comando) => clienteUm.send(comando),
+        },
+        urlFila,
+        {
+          limite: 50,
+          duracaoReservaMs: 120_000,
+        },
+      );
+
+      const publicadorDois = new PublicadorOutbox(
+        new RepositorioOutbox(),
+        {
+          enviar: (comando) => clienteDois.send(comando),
+        },
+        urlFila,
+        {
+          limite: 50,
+          duracaoReservaMs: 120_000,
+        },
+      );
+
+      // Os dois publicadores iniciam a reserva simultaneamente,
+      // usando conexões PostgreSQL e clientes SQS independentes.
+      const [resultadoUm, resultadoDois] = await Promise.all([
+        publicadorUm.publicarPendentes(conexaoUm),
+        publicadorDois.publicarPendentes(conexaoDois),
+      ]);
+
+      expect(resultadoUm.reservados).toBe(50);
+      expect(resultadoDois.reservados).toBe(50);
+
+      expect(resultadoUm.publicados).toBe(50);
+      expect(resultadoDois.publicados).toBe(50);
+
+      expect(resultadoUm.falhas).toBe(0);
+      expect(resultadoDois.falhas).toBe(0);
+
+      expect(
+        resultadoUm.publicados + resultadoDois.publicados,
+      ).toBe(100);
+
+      // Consulta a fila em lotes e remove as mensagens recebidas,
+      // permitindo verificar todos os eventos, não apenas os primeiros dez.
+      const idsRecebidos: string[] = [];
+
+      for (let tentativa = 0; tentativa < 20; tentativa += 1) {
+        const recebimento = await clienteUm.send(
+          new ReceiveMessageCommand({
+            QueueUrl: urlFila,
+            MaxNumberOfMessages: 10,
+            WaitTimeSeconds: 1,
+          }),
+        );
+
+        const mensagens = recebimento.Messages ?? [];
+
+        if (mensagens.length === 0) {
+          break;
+        }
+
+        for (const mensagem of mensagens) {
+          if (!mensagem.Body || !mensagem.ReceiptHandle) {
+            throw new Error(
+              'A fila retornou uma mensagem sem corpo ou ReceiptHandle.',
+            );
+          }
+
+          const payload = JSON.parse(mensagem.Body) as {
+            eventId?: string;
+          };
+
+          if (!payload.eventId) {
+            throw new Error(
+              'Uma mensagem publicada não possui eventId.',
+            );
+          }
+
+          idsRecebidos.push(payload.eventId);
+
+          await clienteUm.send(
+            new DeleteMessageCommand({
+              QueueUrl: urlFila,
+              ReceiptHandle: mensagem.ReceiptHandle,
+            }),
+          );
+        }
+      }
+
+      const idsEsperados = eventos
+        .map((evento) => evento.eventId)
+        .sort();
+
+      expect(idsRecebidos).toHaveLength(100);
+      expect(new Set(idsRecebidos).size).toBe(100);
+      expect([...idsRecebidos].sort()).toEqual(idsEsperados);
+
+      // Confirma também que todos os registros foram marcados
+      // como publicados no PostgreSQL.
+      const registros = await banco.unsafe<{
+        id: string;
+        published_at: Date | null;
+        next_attempt_at: Date | null;
+      }>(
+        `SELECT id, published_at, next_attempt_at
+         FROM outbox_messages
+         WHERE id = ANY($1::uuid[])`,
+        [idsEsperados],
+      );
+
+      expect(registros).toHaveLength(100);
+      expect(
+        registros.every((registro) => registro.published_at !== null),
+      ).toBe(true);
+
+      expect(
+        registros.every((registro) => registro.next_attempt_at === null),
+      ).toBe(true);
+    } finally {
+      try {
+        if (urlFila) {
+          await clienteUm.send(
+            new DeleteQueueCommand({
+              QueueUrl: urlFila,
+            }),
+          );
+        }
+      } finally {
+        await Promise.all([
+          conexaoUm.close(),
+          conexaoDois.close(),
+        ]);
+
+        clienteUm.destroy();
+        clienteDois.destroy();
+      }
+    }
+  });
+});
+
+describe('interrupção real do processo publicador da Outbox', () => {
+  test('recupera evento após encerramento abrupto depois do envio ao SQS', async () => {
+    const evento = criarEvento();
+    const cliente = criarClienteSqs();
+
+    let urlFila: string | undefined;
+
+    try {
+      const fila = await cliente.send(
+        new CreateQueueCommand({
+          QueueName: `outbox-crash-${randomUUID()}.fifo`,
+          Attributes: {
+            FifoQueue: 'true',
+            ContentBasedDeduplication: 'false',
+          },
+        }),
+      );
+
+      if (!fila.QueueUrl) {
+        throw new Error('Não foi possível criar a fila temporária.');
+      }
+
+      urlFila = fila.QueueUrl;
+
+      await repositorio.registrar(banco, evento);
+
+      // Inicia outro processo Bun, com conexão PostgreSQL e cliente SQS próprios.
+      const processo = Bun.spawn(
+        [
+          process.execPath,
+          'run',
+          'test/fixtures/outbox-publisher-crash.ts',
+        ],
+        {
+          cwd: process.cwd(),
+          env: {
+            DATABASE_URL_TEST: databaseUrl,
+            AWS_ENDPOINT: process.env.AWS_ENDPOINT ?? 'http://localhost:4566',
+            AWS_REGION: process.env.AWS_REGION ?? 'us-east-1',
+            AWS_ACCESS_KEY_ID: process.env.AWS_ACCESS_KEY_ID ?? 'test',
+            AWS_SECRET_ACCESS_KEY:
+              process.env.AWS_SECRET_ACCESS_KEY ?? 'test',
+            OUTBOX_TEST_AGGREGATE_ID: evento.aggregateId,
+            OUTBOX_TEST_QUEUE_URL: urlFila,
+          },
+          stdout: 'pipe',
+          stderr: 'pipe',
+        },
+      );
+
+      const codigoSaida = await processo.exited;
+      const saida = await new Response(processo.stdout).text();
+      const erros = await new Response(processo.stderr).text();
+
+      if (codigoSaida !== 73) {
+        throw new Error(
+          [
+            `O processo auxiliar terminou com código ${codigoSaida}, em vez de 73.`,
+            `Saída: ${saida}`,
+            `Erros: ${erros}`,
+          ].join('\n'),
+        );
+      }
+
+      // Confirma que o processo morreu após enviar, mas antes da marcação.
+      const estadoAposInterrupcao = await banco.unsafe<{
+        attempts: number;
+        published_at: Date | null;
+        next_attempt_at: Date | null;
+      }>(
+        `SELECT attempts, published_at, next_attempt_at
+         FROM outbox_messages
+         WHERE id = $1`,
+        [evento.eventId],
+      );
+
+      expect(estadoAposInterrupcao).toHaveLength(1);
+      expect(estadoAposInterrupcao[0].attempts).toBe(1);
+      expect(estadoAposInterrupcao[0].published_at).toBeNull();
+      expect(estadoAposInterrupcao[0].next_attempt_at).not.toBeNull();
+
+      // Aguarda a expiração real da reserva feita pelo processo filho.
+      await new Promise((resolver) => setTimeout(resolver, 1_200));
+
+      const publicadorRecuperacao = new PublicadorOutbox(
+        repositorio,
+        {
+          enviar: (comando) => cliente.send(comando),
+        },
+        urlFila!,
+        {
+          limite: 1,
+          duracaoReservaMs: 30_000,
+        },
+      );
+
+      const resultado = await publicadorRecuperacao.publicarPendentes(
+        criarExecutorIsolado(evento.aggregateId),
+      );
+
+      expect(resultado.reservados).toBe(1);
+      expect(resultado.publicados).toBe(1);
+      expect(resultado.falhas).toBe(0);
+
+      const estadoFinal = await banco.unsafe<{
+        attempts: number;
+        published_at: Date | null;
+        next_attempt_at: Date | null;
+      }>(
+        `SELECT attempts, published_at, next_attempt_at
+         FROM outbox_messages
+         WHERE id = $1`,
+        [evento.eventId],
+      );
+
+      expect(estadoFinal).toHaveLength(1);
+      expect(estadoFinal[0].attempts).toBe(2);
+      expect(estadoFinal[0].published_at).not.toBeNull();
+      expect(estadoFinal[0].next_attempt_at).toBeNull();
+
+      // O SQS FIFO deve disponibilizar apenas uma mensagem,
+      // apesar das duas tentativas de envio com o mesmo ID.
+      const recebimento = await cliente.send(
+        new ReceiveMessageCommand({
+          QueueUrl: urlFila,
+          MaxNumberOfMessages: 10,
+          WaitTimeSeconds: 2,
+        }),
+      );
+
+      const mensagens = recebimento.Messages ?? [];
+
+      expect(mensagens).toHaveLength(1);
+      expect(JSON.parse(mensagens[0].Body!).eventId).toBe(evento.eventId);
+
+      await cliente.send(
+        new DeleteMessageCommand({
+          QueueUrl: urlFila,
+          ReceiptHandle: mensagens[0].ReceiptHandle!,
+        }),
+      );
+
+      const segundaRecepcao = await cliente.send(
+        new ReceiveMessageCommand({
+          QueueUrl: urlFila,
+          MaxNumberOfMessages: 10,
+          WaitTimeSeconds: 2,
+        }),
+      );
+
+      expect(segundaRecepcao.Messages ?? []).toHaveLength(0);
+    } finally {
+      try {
+        if (urlFila) {
+          await cliente.send(
+            new DeleteQueueCommand({
+              QueueUrl: urlFila,
+            }),
+          );
+        }
+      } finally {
+        cliente.destroy();
+      }
+    }
+  });
+});

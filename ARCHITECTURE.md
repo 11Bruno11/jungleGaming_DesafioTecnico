@@ -30,11 +30,20 @@ A publicação de eventos utiliza o padrão Outbox: o evento é persistido junto
 - **MikroORM 7:** acesso ao PostgreSQL, transações e migrações versionadas.
 - **PostgreSQL 16:** persistência relacional e controle transacional.
 - **MiniStack:** emulador local do Amazon SQS.
-- **Docker Compose:** inicialização do PostgreSQL e MiniStack.
+- **Docker Compose:** orquestração do PostgreSQL, MiniStack e aplicação.
+- **Docker:** empacotamento da aplicação NestJS.
 - **decimal.js:** operações monetárias com precisão decimal.
 - **Prometheus:** exposição de métricas da aplicação.
 
-O Compose inicia somente PostgreSQL e MiniStack. A aplicação NestJS é executada separadamente pelo Bun.
+O Docker Compose inicia os três serviços principais:
+
+1. PostgreSQL, com verificação de disponibilidade e volume persistente.
+2. MiniStack, com estado persistente e suporte às filas SQS.
+3. Aplicação NestJS, construída a partir do Dockerfile do backend.
+
+A aplicação utiliza um script de inicialização que aguarda as dependências, executa as migrations, cria e configura as filas SQS e inicia a API.
+
+O serviço da aplicação possui healthcheck baseado no endpoint `/health/ready` e política de reinicialização `unless-stopped`.
 
 ## 3. Dinheiro e precisão financeira
 
@@ -235,11 +244,16 @@ O publicador:
 
 1. Reserva registros pendentes utilizando `FOR UPDATE SKIP LOCKED`.
 2. Incrementa o número de tentativas.
-3. Publica no SQS.
-4. Marca o registro como publicado somente após o envio bem-sucedido.
-5. Registra falhas e agenda nova tentativa com backoff.
+3. Define uma reserva temporária por meio de `next_attempt_at`.
+4. Publica no SQS.
+5. Marca o registro como publicado somente após o envio bem-sucedido.
+6. Registra falhas e agenda nova tentativa com backoff.
 
-A reserva permite múltiplos publicadores sem processar simultaneamente o mesmo registro reservado.
+A reserva permite múltiplos publicadores independentes, utilizando conexões PostgreSQL distintas, sem reservar simultaneamente o mesmo registro.
+
+A reserva possui prazo de expiração. Se o processo publicador morrer antes de concluir a atualização do registro, outro ciclo poderá recuperar o evento quando o prazo expirar.
+
+Foram validados cenários de concorrência com dois publicadores independentes processando 100 eventos, sem perda ou sobreposição de reservas na execução testada.
 
 ### 10.3 Entrega pelo menos uma vez
 
@@ -247,9 +261,15 @@ Existe uma janela em que o SQS pode aceitar a mensagem, mas o processo falhar an
 
 Nesse caso, o evento poderá ser enviado novamente.
 
-Essa duplicidade é compatível com a estratégia de entrega pelo menos uma vez. Os consumidores devem deduplicar eventos utilizando identificadores persistentes.
+Esse comportamento é compatível com a estratégia de entrega pelo menos uma vez. Não existe garantia geral de `exactly-once` entre PostgreSQL e SQS.
 
-As filas de transações utilizam FIFO, com agrupamento por agregado e identificador de deduplicação do evento. A correção financeira não depende exclusivamente da ordenação ou da deduplicação nativa do SQS.
+A fila FIFO utiliza o identificador do evento como identificador de deduplicação. Isso permite ao SQS suprimir envios repetidos dentro de sua janela de deduplicação, mas não substitui a idempotência persistente dos consumidores.
+
+Os consumidores devem deduplicar eventos utilizando identificadores persistentes.
+
+As filas de transações também utilizam FIFO, com agrupamento por agregado. A correção financeira não depende exclusivamente da ordenação ou da deduplicação nativa do SQS.
+
+A recuperação após falha entre o envio ao SQS e a atualização de `published_at` foi validada por teste de integração. Também foi testada a interrupção abrupta de um processo Bun independente exatamente nessa janela, seguida da recuperação por outro publicador.
 
 ### 10.4 Retentativas e DLQ
 
@@ -259,11 +279,15 @@ Erros de processamento não confirmados permitem nova entrega. A política de re
 
 A fila `wager-events.fifo` é o destino dos eventos publicados pela Outbox.
 
-### 10.5 Encerramento gracioso
+### 10.5 Encerramento gracioso e interrupção abrupta
 
 O consumidor e o publicador impedem o início de novos ciclos durante o encerramento e aguardam a execução em andamento antes de destruir seus clientes SQS.
 
 No publicador da Outbox, esse comportamento é coberto por testes unitários específicos.
+
+O encerramento gracioso é diferente de uma interrupção abrupta. O primeiro permite que o serviço aguarde o processamento em andamento; o segundo simula a perda imediata do processo, sem executar sua rotina de encerramento.
+
+O cenário de interrupção abrupta foi validado com um processo Bun independente encerrado por `process.exit(73)` após o envio ao SQS e antes da marcação da Outbox. Após a expiração da reserva, outro publicador recuperou o evento e concluiu a publicação.
 
 ## 11. API e observabilidade
 
@@ -291,7 +315,7 @@ Comando:
 
 `bun run test:unit`
 
-Validam regras de domínio, dinheiro, carteira, estados, eventos, métricas e comportamento isolado do publicador.
+Validam regras de domínio, dinheiro, carteira, estados, eventos, métricas e comportamento isolado do publicador e do encerramento dos serviços.
 
 ### Testes de integração
 
@@ -320,7 +344,11 @@ Os cenários cobertos incluem:
 - Referências pendentes e reprocessamento.
 - Inbox, atomicidade e redelivery.
 - Reserva e publicação da Outbox.
-- Envio e recebimento de mensagens SQS.
+- Reserva concorrente entre conexões PostgreSQL independentes.
+- Concorrência entre dois publicadores independentes processando 100 eventos.
+- Recuperação após falha entre o envio ao SQS e a marcação da Outbox.
+- Interrupção abrupta real de um processo publicador e recuperação por outro processo.
+- Envio, recebimento e redirecionamento de mensagens SQS para DLQ.
 
 ### Testes E2E
 
@@ -337,16 +365,24 @@ Comandos:
 - `bun run build`
 - `bun run lint`
 
-O lint atualmente apresenta avisos `typescript(await-thenable)` em expectativas assíncronas de testes de integração, sem erros de lint.
+Na validação geral realizada em 03/12/2026:
+
+- Build concluído com sucesso.
+- Suíte completa: 161 testes aprovados, 0 falhas e 481 verificações.
+- Integração: 54 testes aprovados, 0 falhas e 311 verificações.
+- Lint: 0 erros e 16 avisos `typescript(await-thenable)` em expectativas de testes de integração.
+
+Os avisos do lint não foram ocultados pela remoção indiscriminada de `await`. Os testes assíncronos permanecem com suas esperas explícitas.
 
 ## 13. Limitações conhecidas
 
 - **Autenticação:** não implementada, conforme priorização do desafio. O `AuthGuard` está registrado globalmente, mas retorna `true` temporariamente e não valida tokens. A interface `ProvedorIdentidadePort` define um ponto de extensão para futura integração com provedor externo. Nesta entrega, os endpoints permanecem acessíveis sem autenticação.
 - **Teste de carga:** ainda não realizado.
 - **Teste manual HTTP financeiro:** validado em 02/12/2026 para criação de carteira, processamento de BET, replay idempotente e consultas de carteira, ledger e transação.
-- **Limpeza do teste SQS:** a limpeza de recursos do teste isolado de SQS ainda pode ser aprimorada.
-- **Lint:** existem avisos de `await-thenable` em expectativas de testes de integração.
-- **Infraestrutura:** o Docker Compose inicia PostgreSQL e MiniStack; a aplicação é iniciada separadamente pelo Bun. Não há serviço de aplicação ou Dockerfile configurado no Compose.
+- **Entrega de eventos:** a integração PostgreSQL/SQS utiliza entrega pelo menos uma vez. A deduplicação FIFO possui janela limitada e não representa garantia geral de `exactly-once`.
+- **Lint:** existem 16 avisos `typescript(await-thenable)` em expectativas de testes de integração, sem erros de lint.
+- **Persistência do MiniStack:** foi validada a restauração das filas após parada normal e reinicialização. Não foram validados cenários de corrupção do estado persistido ou falha de energia.
+- **Autenticação e segurança de produção:** as credenciais e configurações do Compose são destinadas ao ambiente local de desenvolvimento. O ambiente de produção exige configuração própria de credenciais, autenticação e controles de segurança.
 
 ## 14. Persistência da infraestrutura local
 
@@ -357,8 +393,12 @@ O Docker Compose utiliza volumes nomeados:
 
 A persistência do MiniStack é habilitada com `PERSIST_STATE=1` e `STATE_DIR=/tmp/ministack-state`. O serviço possui política de reinicialização `unless-stopped`.
 
+O serviço PostgreSQL possui healthcheck com `pg_isready`. A aplicação aguarda a disponibilidade do banco e do MiniStack, executa as migrations, cria as filas e inicia a API.
+
+A aplicação também possui healthcheck HTTP pelo endpoint `/health/ready`, permitindo acompanhar a prontidão das dependências.
+
 **Validação realizada:** as três filas (`wager-transactions.fifo`, `wager-transactions-dlq.fifo` e `wager-events.fifo`) foram criadas. O MiniStack foi parado normalmente e iniciado novamente, e as filas foram restauradas sem executar novamente o script de criação.
 
 O endpoint `/health/ready` retornou HTTP 200 após a recuperação, com PostgreSQL e SQS saudáveis.
 
-**Limitação:** não foram validados cenários de encerramento abrupto, falha de energia ou corrupção dos arquivos de estado.
+**Limitação:** a persistência foi validada após parada normal e reinicialização. Não foram validados cenários de encerramento abrupto do próprio MiniStack, falha de energia ou corrupção dos arquivos de estado.

@@ -663,10 +663,10 @@ export class ServicoFinanceiro {
                         `SELECT id
                         FROM wager_transactions
                         WHERE reference_transaction_id = $1
-                        AND kind = $2
+                        AND kind IN ('REFUND', 'ROLLBACK')
                         AND status = 'PROCESSED'
                         LIMIT 1`,
-                        [referencia.id, dados.kind],
+                        [referencia.id],
                     );
 
                     if (reversoes.length > 0) {
@@ -1176,10 +1176,10 @@ export class ServicoFinanceiro {
                             `SELECT id
                             FROM wager_transactions
                             WHERE reference_transaction_id = $1
-                            AND kind = $2
+                            AND kind IN ('REFUND', 'ROLLBACK')
                             AND status = 'PROCESSED'
                             LIMIT 1`,
-                            [referencia.id, pendente.kind],
+                            [referencia.id],
                         );
 
                         if (reversoes.length > 0) {
@@ -1449,6 +1449,7 @@ export class ServicoFinanceiro {
         });
     }
 
+
     async consultarLedger(
         walletId: string,
         cursor?: string,
@@ -1467,23 +1468,54 @@ export class ServicoFinanceiro {
             });
         }
 
+        let cursorCreatedAt: string | null = null;
         let cursorId: string | null = null;
 
-        if (cursor) {
+        if (cursor !== undefined) {
             try {
-                cursorId = Buffer.from(cursor, 'base64url').toString('utf8');
-            } catch {
-                throw new BadRequestException({
-                    code: 'INVALID_CURSOR',
-                    message: 'Cursor inválido.',
-                });
-            }
+                if (!/^[A-Za-z0-9_-]+$/.test(cursor)) {
+                    throw new Error('Formato Base64URL inválido.');
+                }
 
-            if (
-                !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(
-                    cursorId,
-                )
-            ) {
+                const conteudo = Buffer.from(cursor, 'base64url').toString('utf8');
+
+                if (Buffer.from(conteudo, 'utf8').toString('base64url') !== cursor) {
+                    throw new Error('Cursor Base64URL não canônico.');
+                }
+
+                const dados: unknown = JSON.parse(conteudo);
+
+                if (
+                    typeof dados !== 'object' ||
+                    dados === null ||
+                    !('createdAt' in dados) ||
+                    !('id' in dados)
+                ) {
+                    throw new Error('Estrutura do cursor inválida.');
+                }
+
+                const cursorDados = dados as {
+                    createdAt: unknown;
+                    id: unknown;
+                };
+
+                if (
+                    typeof cursorDados.createdAt !== 'string' ||
+                    !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{6}Z$/.test(
+                        cursorDados.createdAt,
+                    ) ||
+                    !Number.isFinite(Date.parse(cursorDados.createdAt)) ||
+                    typeof cursorDados.id !== 'string' ||
+                    !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(
+                        cursorDados.id,
+                    )
+                ) {
+                    throw new Error('Valores do cursor inválidos.');
+                }
+
+                cursorCreatedAt = cursorDados.createdAt;
+                cursorId = cursorDados.id;
+            } catch {
                 throw new BadRequestException({
                     code: 'INVALID_CURSOR',
                     message: 'Cursor inválido.',
@@ -1512,6 +1544,7 @@ export class ServicoFinanceiro {
                 balance_before: string;
                 balance_after: string;
                 created_at: Date;
+                created_at_cursor: string;
             }>(
                 `SELECT
                     id,
@@ -1521,13 +1554,20 @@ export class ServicoFinanceiro {
                     currency,
                     balance_before::text,
                     balance_after::text,
-                    created_at
-                 FROM wallet_ledger_entries
-                 WHERE wallet_id = $1
-                   AND ($2::uuid IS NULL OR id < $2::uuid)
-                 ORDER BY id DESC
-                 LIMIT $3`,
-                [walletId, cursorId, limite + 1],
+                    created_at,
+                    to_char(
+                        created_at AT TIME ZONE 'UTC',
+                        'YYYY-MM-DD"T"HH24:MI:SS.US"Z"'
+                    ) AS created_at_cursor
+                FROM wallet_ledger_entries
+                WHERE wallet_id = $1
+                AND (
+                    $2::timestamptz IS NULL
+                    OR (created_at, id) < ($2::timestamptz, $3::uuid)
+                )
+                ORDER BY created_at DESC, id DESC
+                LIMIT $4`,
+                [walletId, cursorCreatedAt, cursorId, limite + 1],
             );
 
             const possuiProximaPagina = linhas.length > limite;
@@ -1549,11 +1589,17 @@ export class ServicoFinanceiro {
                 })),
                 nextCursor:
                     possuiProximaPagina && ultimo
-                        ? Buffer.from(ultimo.id).toString('base64url')
+                        ? Buffer.from(
+                            JSON.stringify({
+                                createdAt: ultimo.created_at_cursor,
+                                id: ultimo.id,
+                            }),
+                        ).toString('base64url')
                         : null,
             };
         });
     }
+
 
     async consultarTransacao(transactionId: string) {
         return this.orm.em.fork().transactional(async (em) => {

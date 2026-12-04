@@ -212,7 +212,7 @@ describe('constraints do banco', () => {
     ).rejects.toThrow();
   });
 
-  test('permite REFUND e ROLLBACK para a mesma referência, mas rejeita repetição do mesmo tipo', async () => {
+  test('permite apenas uma reversão processada por referência', async () => {
     const carteira = await criarCarteira('100.00');
 
     const aposta = await criarTransacao(carteira, {
@@ -220,38 +220,47 @@ describe('constraints do banco', () => {
       external_transaction_id: 'ext-aposta',
     });
 
-    const reembolso = {
+    const reembolso = await criarTransacao(carteira, {
       kind: 'REFUND',
+      external_transaction_id: 'ext-refund',
       reference_external_transaction_id: 'ext-aposta',
       reference_transaction_id: aposta,
       status: 'PROCESSED',
-    };
+    });
 
-    const estorno = {
+    await expect(
+      criarTransacao(carteira, {
+        kind: 'ROLLBACK',
+        reference_external_transaction_id: 'ext-aposta',
+        reference_transaction_id: aposta,
+        status: 'PROCESSED',
+      }),
+    ).rejects.toThrow();
+
+    const rollbackDoRefund = await criarTransacao(carteira, {
       kind: 'ROLLBACK',
-      reference_external_transaction_id: 'ext-aposta',
-      reference_transaction_id: aposta,
+      reference_external_transaction_id: 'ext-refund',
+      reference_transaction_id: reembolso,
       status: 'PROCESSED',
-    };
+    });
 
-    await criarTransacao(carteira, reembolso);
-    await criarTransacao(carteira, estorno);
+    expect(rollbackDoRefund).toBeTruthy();
 
-    await expect(
-      criarTransacao(carteira, reembolso),
-    ).rejects.toThrow();
-
-    await expect(
-      criarTransacao(carteira, estorno),
-    ).rejects.toThrow();
-
-    const [resultado] = await banco`
+    const [reversoesDaAposta] = await banco`
       SELECT COUNT(*)::int AS total
       FROM wager_transactions
       WHERE reference_transaction_id = ${aposta}
         AND kind IN ('REFUND', 'ROLLBACK')
         AND status = 'PROCESSED'`;
 
-    expect(resultado.total).toBe(2);
+    const [reversoesDoRefund] = await banco`
+      SELECT COUNT(*)::int AS total
+      FROM wager_transactions
+      WHERE reference_transaction_id = ${reembolso}
+        AND kind IN ('REFUND', 'ROLLBACK')
+        AND status = 'PROCESSED'`;
+
+    expect(reversoesDaAposta.total).toBe(1);
+    expect(reversoesDoRefund.total).toBe(1);
   });
 });

@@ -152,7 +152,7 @@ O schema possui garantias como:
 - Obrigatoriedade de referência para `REFUND` e `ROLLBACK`.
 - Validação de status e tipo da transação.
 - Índice único parcial para impedir mais de um lançamento por transação e carteira, conforme a regra definida no schema.
-- Índice único parcial para impedir repetição de uma reversão do mesmo tipo sobre a mesma referência.
+- Índice único parcial sobre `reference_transaction_id` para impedir mais de uma reversão processada (`REFUND` ou `ROLLBACK`) sobre a mesma transação de referência.
 - Proteção contra alteração de transações finalizadas.
 - Proteção contra alteração e exclusão de lançamentos do razão.
 - Constraint de consistência aritmética dos lançamentos.
@@ -164,19 +164,17 @@ As constraints e triggers são verificadas por testes de integração contra Pos
 
 ### 7.1 Reversões
 
-A regra do desafio estabelece que uma referência não pode ser revertida duas vezes pelo mesmo tipo de operação.
+Uma transação de referência só pode receber uma reversão processada. A regra vale em conjunto para `REFUND` e `ROLLBACK`: não é permitido processar as duas operações contra a mesma referência, nem repetir qualquer uma delas.
 
-A interpretação implementada é:
+O controle é implementado por um índice único parcial sobre `reference_transaction_id`, aplicado às transações dos tipos `REFUND` e `ROLLBACK` com status `PROCESSED`.
 
-- Uma referência pode receber um `REFUND`.
-- Uma referência pode receber um `ROLLBACK`.
-- Não pode receber dois `REFUND` nem dois `ROLLBACK`.
+Um `ROLLBACK` pode referenciar uma transação `REFUND` já processada. Isso permite reverter o crédito realizado pelo reembolso sem criar uma segunda reversão diretamente sobre a aposta original.
 
-Portanto, o controle de unicidade utiliza a combinação `(reference_transaction_id, kind)`.
+Exemplo de cadeia válida:
 
-Essa interpretação permite um `REFUND` e um `ROLLBACK` para a mesma referência, pois são tipos distintos. Não foi adotada uma restrição de apenas uma reversão total por referência.
+`BET → REFUND → ROLLBACK(REFUND)`
 
-Os testes de integração verificam tanto a permissão de tipos distintos quanto a rejeição de repetição do mesmo tipo.
+A cadeia mantém uma única reversão processada para cada referência. A constraint no PostgreSQL protege a regra inclusive quando há concorrência entre instâncias.
 
 ### 7.2 Operação OPENING
 
@@ -498,12 +496,12 @@ Comandos:
 - `bun run build`
 - `bun run lint`
 
-Na validação geral realizada em 03/12/2026:
+Na validação geral realizada em 04/12/2026:
 
 - Build concluído com sucesso.
-- Suíte completa: 161 testes aprovados, 0 falhas e 481 verificações.
-- Integração: 54 testes aprovados, 0 falhas e 311 verificações.
-- Lint: 0 erros e 16 avisos `typescript(await-thenable)` em expectativas de testes de integração.
+- Suíte completa: 163 testes aprovados, 0 falhas e 501 verificações.
+- Integração: 56 testes aprovados, 0 falhas e 331 verificações.
+- Lint: 0 erros e 18 avisos `typescript(await-thenable)` em expectativas assíncronas dos testes.
 
 Os avisos do lint não foram ocultados pela remoção indiscriminada de `await`. Os testes assíncronos permanecem com suas esperas explícitas.
 
@@ -512,9 +510,10 @@ Os avisos do lint não foram ocultados pela remoção indiscriminada de `await`.
 - **Autenticação:** não implementada, conforme priorização do desafio. O `AuthGuard` está registrado globalmente, mas retorna `true` temporariamente e não valida tokens. A interface `ProvedorIdentidadePort` define um ponto de extensão para futura integração com provedor externo. Nesta entrega, os endpoints permanecem acessíveis sem autenticação.
 - **Teste de carga:** não foi realizado benchmark formal de throughput, latência sob carga prolongada ou capacidade máxima. Foram realizados testes funcionais de concorrência HTTP distribuída com 50 requisições simultâneas.
 - **Entrega de eventos:** a integração PostgreSQL/SQS utiliza entrega pelo menos uma vez. A deduplicação FIFO possui janela limitada e não representa garantia geral de `exactly-once`.
-- **Lint:** existem 16 avisos `typescript(await-thenable)` em expectativas de testes de integração, sem erros de lint.
+- **Lint:** existem 18 avisos `typescript(await-thenable)` em expectativas assíncronas dos testes, sem erros de lint.
 - **Persistência do MiniStack:** foi validada a restauração das filas após parada normal e reinicialização. Não foram validados cenários de corrupção do estado persistido ou falha de energia.
 - **Autenticação e segurança de produção:** as credenciais e configurações do Compose são destinadas ao ambiente local de desenvolvimento. O ambiente de produção exige configuração própria de credenciais, autenticação e controles de segurança.
+- **Paginação do ledger:** utiliza cursor por chave composta `(created_at, id)`, com ordenação determinística. Não representa uma fotografia imutável do histórico: lançamentos inseridos durante a navegação podem não aparecer nas páginas seguintes se forem mais recentes que o cursor. A paginação não oferece isolamento de snapshot entre requisições.
 
 ## 14. Persistência da infraestrutura local
 

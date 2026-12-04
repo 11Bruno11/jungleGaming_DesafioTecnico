@@ -679,12 +679,11 @@
         },
         {
           "columnNames": [
-            "reference_transaction_id",
-            "kind"
+            "reference_transaction_id"
           ],
-          "composite": true,
+          "composite": false,
           "constraint": false,
-          "keyName": "wt_one_reversal_per_reference_kind",
+          "keyName": "wt_one_reversal_per_reference",
           "primary": false,
           "unique": true,
           "where": "(kind = ANY (ARRAY['REFUND'::text, 'ROLLBACK'::text])) AND (status = 'PROCESSED'::text)"
@@ -953,6 +952,31 @@
           "keyName": "ledger_one_entry_per_tx_wallet",
           "primary": false,
           "unique": true
+        },
+        {
+          "columnNames": [
+            "wallet_id",
+            "created_at",
+            "id"
+          ],
+          "composite": true,
+          "constraint": false,
+          "keyName": "ledger_wallet_created_id_idx",
+          "primary": false,
+          "unique": false,
+          "columns": [
+            {
+              "name": "wallet_id"
+            },
+            {
+              "name": "created_at",
+              "sort": "DESC"
+            },
+            {
+              "name": "id",
+              "sort": "DESC"
+            }
+          ]
         },
         {
           "columnNames": [

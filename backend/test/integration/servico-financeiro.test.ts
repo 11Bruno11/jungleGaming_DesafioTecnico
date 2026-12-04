@@ -690,11 +690,21 @@ describe('consultas financeiras — PostgreSQL', () => {
     expect(resultado.updatedAt).toBeTruthy();
   });
 
-  test('consulta ledger com paginação por cursor sem repetir lançamentos', async () => {
+  test('consulta ledger em ordem cronológica e pagina sem repetir lançamentos', async () => {
     const carteira = await criarCarteira('100.00');
     const aposta = dadosAposta(carteira, '25.00');
 
     await servico.processarAposta('consulta-ledger-paginado', aposta);
+
+    const ordemEsperada = await banco.unsafe<{ id: string }[]>(
+      `SELECT id
+       FROM wallet_ledger_entries
+       WHERE wallet_id = $1
+       ORDER BY created_at DESC, id DESC`,
+      [carteira.id],
+    );
+
+    expect(ordemEsperada).toHaveLength(2);
 
     const primeiraPagina = await servico.consultarLedger(
       carteira.id,
@@ -704,6 +714,16 @@ describe('consultas financeiras — PostgreSQL', () => {
 
     expect(primeiraPagina.items).toHaveLength(1);
     expect(primeiraPagina.nextCursor).toBeTruthy();
+    expect(primeiraPagina.items[0].id).toBe(ordemEsperada[0].id);
+
+    const dadosCursor = JSON.parse(
+      Buffer.from(primeiraPagina.nextCursor!, 'base64url').toString('utf8'),
+    );
+
+    expect(dadosCursor).toMatchObject({
+      id: primeiraPagina.items[0].id,
+    });
+    expect(typeof dadosCursor.createdAt).toBe('string');
 
     const segundaPagina = await servico.consultarLedger(
       carteira.id,
@@ -713,10 +733,15 @@ describe('consultas financeiras — PostgreSQL', () => {
 
     expect(segundaPagina.items).toHaveLength(1);
     expect(segundaPagina.nextCursor).toBeNull();
+    expect(segundaPagina.items[0].id).toBe(ordemEsperada[1].id);
+    expect(primeiraPagina.items[0].id).not.toBe(
+      segundaPagina.items[0].id,
+    );
 
-    expect(primeiraPagina.items[0].id).not.toBe(segundaPagina.items[0].id);
-
-    const ids = [primeiraPagina.items[0].id, segundaPagina.items[0].id];
+    const ids = [
+      primeiraPagina.items[0].id,
+      segundaPagina.items[0].id,
+    ];
 
     const idsBanco = await banco.unsafe<{ total: number }[]>(
       `SELECT COUNT(*)::int AS total
@@ -729,15 +754,38 @@ describe('consultas financeiras — PostgreSQL', () => {
     expect(idsBanco[0].total).toBe(2);
   });
 
-  test('rejeita cursor e limite inválidos', async () => {
+  test('rejeita cursor malformado e limite inválido', async () => {
     const carteira = await criarCarteira();
 
     await expect(
       servico.consultarLedger(carteira.id, 'cursor-invalido'),
     ).rejects.toThrow();
 
+    const cursorJsonInvalido = Buffer.from('nao-e-json').toString(
+      'base64url',
+    );
+
+    await expect(
+      servico.consultarLedger(carteira.id, cursorJsonInvalido),
+    ).rejects.toThrow();
+
+    const cursorSemData = Buffer.from(
+      JSON.stringify({
+        id: randomUUID(),
+        createdAt: 'data-invalida',
+      }),
+    ).toString('base64url');
+
+    await expect(
+      servico.consultarLedger(carteira.id, cursorSemData),
+    ).rejects.toThrow();
+
     await expect(
       servico.consultarLedger(carteira.id, undefined, '101'),
+    ).rejects.toThrow();
+
+    await expect(
+      servico.consultarLedger(carteira.id, undefined, '0'),
     ).rejects.toThrow();
   });
 
@@ -942,7 +990,7 @@ describe('reversões financeiras — PostgreSQL', () => {
     expect([...lancamentos]).toEqual([{ direction: 'DEBIT', amount: '30.00' }]);
   });
 
-  test('permite REFUND e ROLLBACK sobre a mesma referência', async () => {
+  test('rejeita REFUND e ROLLBACK simultâneos sobre a mesma BET', async () => {
     const carteira = await criarCarteira('100.00');
     const aposta = dadosAposta(carteira, '25.00');
 
@@ -970,13 +1018,17 @@ describe('reversões financeiras — PostgreSQL', () => {
     );
 
     expect(bet.status).toBe('PROCESSED');
+
     expect(refund).toMatchObject({
       status: 'PROCESSED',
       balance: { amount: '100.00', currency: 'BRL' },
     });
+
     expect(rollback).toMatchObject({
-      status: 'PROCESSED',
-      balance: { amount: '125.00', currency: 'BRL' },
+      status: 'REJECTED',
+      failureCode: 'REFERENCE_ALREADY_REVERSED',
+      httpStatus: 422,
+      balance: { amount: '100.00', currency: 'BRL' },
     });
 
     const reversoes = await banco.unsafe<
@@ -985,6 +1037,7 @@ describe('reversões financeiras — PostgreSQL', () => {
       `SELECT kind, reference_transaction_id
        FROM wager_transactions
        WHERE id IN ($1, $2)
+         AND status = 'PROCESSED'
        ORDER BY kind`,
       [refund.transactionId, rollback.transactionId],
     );
@@ -994,39 +1047,81 @@ describe('reversões financeiras — PostgreSQL', () => {
         kind: 'REFUND',
         reference_transaction_id: bet.transactionId,
       },
-      {
-        kind: 'ROLLBACK',
-        reference_transaction_id: bet.transactionId,
-      },
     ]);
 
-    const lancamentosRefund = await banco.unsafe<
-      { direction: string; amount: string }[]
-    >(
-      `SELECT direction, amount::text
-       FROM wallet_ledger_entries
-       WHERE transaction_id = $1`,
-      [refund.transactionId],
-    );
-
-    const lancamentosRollback = await banco.unsafe<
-      { direction: string; amount: string }[]
-    >(
-      `SELECT direction, amount::text
+    const lancamentosRollback = await banco.unsafe<{ total: number }[]>(
+      `SELECT COUNT(*)::int AS total
        FROM wallet_ledger_entries
        WHERE transaction_id = $1`,
       [rollback.transactionId],
     );
 
-    expect(lancamentosRefund).toEqual([
-      { direction: 'CREDIT', amount: '25.00' },
-    ]);
-    expect(lancamentosRollback).toEqual([
-      { direction: 'CREDIT', amount: '25.00' },
+    expect(lancamentosRollback[0].total).toBe(0);
+
+    const carteiraFinal = await servico.consultarCarteira(carteira.id);
+    expect(carteiraFinal.balance.amount).toBe('100.00');
+  });
+
+  test('permite ROLLBACK de um REFUND sem reverter novamente a BET original', async () => {
+    const carteira = await criarCarteira('100.00');
+    const aposta = dadosAposta(carteira, '25.00');
+
+    const bet = await servico.processarAposta(
+      'rollback-refund-bet-original',
+      aposta,
+    );
+
+    const dadosRefund = {
+      ...dadosAposta(carteira, '25.00'),
+      kind: TipoAposta.Reembolso,
+      referenceExternalTransactionId: aposta.externalTransactionId,
+    };
+
+    const refund = await servico.processarAposta(
+      'rollback-refund-refund',
+      dadosRefund,
+    );
+
+    const rollback = await servico.processarAposta(
+      'rollback-refund-estorno',
+      {
+        ...dadosAposta(carteira, '25.00'),
+        kind: TipoAposta.Estorno,
+        referenceExternalTransactionId: dadosRefund.externalTransactionId,
+      },
+    );
+
+    expect(bet.status).toBe('PROCESSED');
+    expect(refund.status).toBe('PROCESSED');
+
+    expect(rollback).toMatchObject({
+      status: 'PROCESSED',
+      balance: { amount: '75.00', currency: 'BRL' },
+    });
+
+    const referencias = await banco.unsafe<
+      { kind: string; reference_transaction_id: string }[]
+    >(
+      `SELECT kind, reference_transaction_id
+       FROM wager_transactions
+       WHERE id IN ($1, $2)
+       ORDER BY kind`,
+      [refund.transactionId, rollback.transactionId],
+    );
+
+    expect(referencias).toEqual([
+      {
+        kind: 'REFUND',
+        reference_transaction_id: bet.transactionId,
+      },
+      {
+        kind: 'ROLLBACK',
+        reference_transaction_id: refund.transactionId,
+      },
     ]);
 
     const carteiraFinal = await servico.consultarCarteira(carteira.id);
-    expect(carteiraFinal.balance.amount).toBe('125.00');
+    expect(carteiraFinal.balance.amount).toBe('75.00');
   });
   test('rejeita REFUND quando a referência não é uma BET', async () => {
     const carteira = await criarCarteira('100.00');
@@ -1222,6 +1317,82 @@ describe('reversões financeiras — PostgreSQL', () => {
     expect(lancamentos[0].total).toBe(1);
   });
 
+  test('worker rejeita REFUND pendente quando a BET já recebeu ROLLBACK', async () => {
+    const carteira = await criarCarteira('100.00');
+    const externalReferenceId = randomUUID();
+
+    const refund = await servico.processarAposta(
+      'worker-reversao-cruzada-pendente',
+      {
+        ...dadosAposta(carteira, '25.00'),
+        kind: TipoAposta.Reembolso,
+        referenceExternalTransactionId: externalReferenceId,
+      },
+    );
+
+    expect(refund.status).toBe('PENDING_REFERENCE');
+
+    const aposta = await servico.processarAposta(
+      'worker-reversao-cruzada-bet',
+      {
+        ...dadosAposta(carteira, '25.00'),
+        externalTransactionId: externalReferenceId,
+      },
+    );
+
+    expect(aposta.status).toBe('PROCESSED');
+
+    const rollback = await servico.processarAposta(
+      'worker-reversao-cruzada-rollback',
+      {
+        ...dadosAposta(carteira, '25.00'),
+        kind: TipoAposta.Estorno,
+        referenceExternalTransactionId: externalReferenceId,
+      },
+    );
+
+    expect(rollback.status).toBe('PROCESSED');
+
+    await banco.unsafe(
+      `UPDATE wager_transactions
+       SET next_attempt_at = now()
+       WHERE id = $1`,
+      [refund.transactionId],
+    );
+
+    const resultado = await servico.reprocessarReferenciasPendentes();
+
+    expect(resultado).toEqual({
+      processadas: 0,
+      rejeitadas: 1,
+    });
+
+    const pendente = await banco.unsafe<
+      { status: string; failure_code: string }[]
+    >(
+      `SELECT status, failure_code
+       FROM wager_transactions
+       WHERE id = $1`,
+      [refund.transactionId],
+    );
+
+    expect(pendente[0]).toEqual({
+      status: 'REJECTED',
+      failure_code: 'REFERENCE_ALREADY_REVERSED',
+    });
+
+    const lancamentosRefund = await banco.unsafe<{ total: number }[]>(
+      `SELECT COUNT(*)::int AS total
+       FROM wallet_ledger_entries
+       WHERE transaction_id = $1`,
+      [refund.transactionId],
+    );
+
+    expect(lancamentosRefund[0].total).toBe(0);
+
+    const carteiraFinal = await servico.consultarCarteira(carteira.id);
+    expect(carteiraFinal.balance.amount).toBe('100.00');
+  });
   test('duas instâncias reprocessam a mesma referência sem duplicar o crédito', async () => {
     const carteira = await criarCarteira('100.00');
     const externalReferenceId = randomUUID();

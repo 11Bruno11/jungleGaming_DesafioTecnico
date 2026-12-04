@@ -2408,4 +2408,233 @@ describe('consumidor SQS — integração com MiniStack e PostgreSQL', () => {
       }
     }
   }, 15_000);
+
+  test('recupera mensagem após morte real do consumidor depois do commit e antes do ACK', async () => {
+    const cliente = new SQSClient({
+      endpoint: process.env.AWS_ENDPOINT ?? 'http://localhost:4566',
+      region: process.env.AWS_REGION ?? 'us-east-1',
+      credentials: {
+        accessKeyId: process.env.AWS_ACCESS_KEY_ID ?? 'test',
+        secretAccessKey: process.env.AWS_SECRET_ACCESS_KEY ?? 'test',
+      },
+    });
+
+    const nomeFila = `wager-consumer-crash-${randomUUID().replaceAll('-', '')}.fifo`;
+
+    let urlFila: string | undefined;
+    let consumidor: ServicoConsumidorSqs | undefined;
+
+    const urlAnterior = process.env.AWS_TRANSACTIONS_QUEUE_URL;
+    const esperaAnterior = process.env.SQS_WAIT_TIME_SECONDS;
+    const visibilidadeAnterior = process.env.SQS_VISIBILITY_TIMEOUT_SECONDS;
+
+    try {
+      const respostaFila = await cliente.send(
+        new CreateQueueCommand({
+          QueueName: nomeFila,
+          Attributes: {
+            FifoQueue: 'true',
+            ContentBasedDeduplication: 'false',
+            VisibilityTimeout: '1',
+          },
+        }),
+      );
+
+      urlFila = respostaFila.QueueUrl;
+
+      if (!urlFila) {
+        throw new Error('O MiniStack não retornou a URL da fila.');
+      }
+
+      process.env.AWS_TRANSACTIONS_QUEUE_URL = urlFila;
+      process.env.SQS_WAIT_TIME_SECONDS = '0';
+      process.env.SQS_VISIBILITY_TIMEOUT_SECONDS = '1';
+
+      const carteira = await criarCarteira('100.00');
+      const aposta = dadosAposta(carteira, '30.00');
+
+      const envio = await cliente.send(
+        new SendMessageCommand({
+          QueueUrl: urlFila,
+          MessageBody: JSON.stringify({
+            ...aposta,
+            correlationId: 'correlation-consumer-crash',
+          }),
+          MessageGroupId: 'grupo-consumer-crash',
+          MessageDeduplicationId: randomUUID(),
+        }),
+      );
+
+      expect(envio.MessageId).toBeTruthy();
+
+      // Processo Bun independente, com conexão própria ao PostgreSQL.
+      const processo = Bun.spawn(
+        [
+          process.execPath,
+          'run',
+          'test/fixtures/consumer-crash.ts',
+        ],
+        {
+          cwd: process.cwd(),
+          env: {
+            DATABASE_URL_TEST: databaseUrl,
+            AWS_ENDPOINT: process.env.AWS_ENDPOINT ?? 'http://localhost:4566',
+            AWS_REGION: process.env.AWS_REGION ?? 'us-east-1',
+            AWS_ACCESS_KEY_ID: process.env.AWS_ACCESS_KEY_ID ?? 'test',
+            AWS_SECRET_ACCESS_KEY:
+              process.env.AWS_SECRET_ACCESS_KEY ?? 'test',
+            AWS_TRANSACTIONS_QUEUE_URL: urlFila,
+            SQS_WAIT_TIME_SECONDS: '0',
+            SQS_VISIBILITY_TIMEOUT_SECONDS: '1',
+          },
+          stdout: 'pipe',
+          stderr: 'pipe',
+        },
+      );
+
+      const codigoSaida = await processo.exited;
+      const saida = await new Response(processo.stdout).text();
+      const erros = await new Response(processo.stderr).text();
+
+      if (codigoSaida !== 73) {
+        throw new Error(
+          [
+            `O consumidor terminou com código ${codigoSaida}, em vez de 73.`,
+            `Saída: ${saida}`,
+            `Erros: ${erros}`,
+          ].join('\n'),
+        );
+      }
+
+      // Confirma que a operação financeira foi persistida antes do crash.
+      const carteiraAposCrash = await servico.consultarCarteira(carteira.id);
+
+      expect(carteiraAposCrash.balance.amount).toBe('70.00');
+
+      const transacoesAposCrash = await banco.unsafe<{ id: string }[]>(
+        `SELECT id
+         FROM wager_transactions
+         WHERE external_transaction_id = $1`,
+        [aposta.externalTransactionId],
+      );
+
+      expect(transacoesAposCrash).toHaveLength(1);
+
+      const inboxAposCrash = await banco.unsafe<
+        { total: number; processadas: number }[]
+      >(
+        `SELECT
+           COUNT(*)::int AS total,
+           COUNT(processed_at)::int AS processadas
+         FROM inbox_messages
+         WHERE consumer_name = $1
+         AND message_id = $2`,
+        ['wager-transactions-v1', envio.MessageId],
+      );
+
+      expect(inboxAposCrash[0].total).toBe(1);
+      expect(inboxAposCrash[0].processadas).toBe(1);
+
+      // O processo morreu antes do ACK. Aguarda a visibilidade expirar.
+      await new Promise((resolve) => setTimeout(resolve, 1_200));
+
+      // Um novo consumidor recebe a mesma mensagem e reconhece a Inbox.
+      consumidor = new ServicoConsumidorSqs(servico, metricas);
+
+      await consumidor.consumirMensagens();
+
+      const carteiraFinal = await servico.consultarCarteira(carteira.id);
+
+      expect(carteiraFinal.balance.amount).toBe('70.00');
+
+      const transacoesFinais = await banco.unsafe<{ id: string }[]>(
+        `SELECT id
+         FROM wager_transactions
+         WHERE external_transaction_id = $1`,
+        [aposta.externalTransactionId],
+      );
+
+      expect(transacoesFinais).toHaveLength(1);
+
+      const lancamentos = await banco.unsafe<{ total: number }[]>(
+        `SELECT COUNT(*)::int AS total
+         FROM wallet_ledger_entries
+         WHERE transaction_id = $1
+         AND direction = 'DEBIT'`,
+        [transacoesFinais[0].id],
+      );
+
+      expect(lancamentos[0].total).toBe(1);
+
+      const inboxFinal = await banco.unsafe<
+        { total: number; processadas: number }[]
+      >(
+        `SELECT
+           COUNT(*)::int AS total,
+           COUNT(processed_at)::int AS processadas
+         FROM inbox_messages
+         WHERE consumer_name = $1
+         AND message_id = $2`,
+        ['wager-transactions-v1', envio.MessageId],
+      );
+
+      expect(inboxFinal[0].total).toBe(1);
+      expect(inboxFinal[0].processadas).toBe(1);
+
+      const atributosFila = await cliente.send(
+        new GetQueueAttributesCommand({
+          QueueUrl: urlFila,
+          AttributeNames: [
+            'ApproximateNumberOfMessages',
+            'ApproximateNumberOfMessagesNotVisible',
+          ],
+        }),
+      );
+
+      expect(
+        Number(atributosFila.Attributes?.ApproximateNumberOfMessages ?? 0),
+      ).toBe(0);
+
+      expect(
+        Number(
+          atributosFila.Attributes?.ApproximateNumberOfMessagesNotVisible ?? 0,
+        ),
+      ).toBe(0);
+    } finally {
+      try {
+        if (consumidor) {
+          await consumidor.onModuleDestroy();
+        }
+      } finally {
+        try {
+          if (urlFila) {
+            await cliente.send(
+              new DeleteQueueCommand({ QueueUrl: urlFila }),
+            );
+          }
+        } finally {
+          if (urlAnterior === undefined) {
+            delete process.env.AWS_TRANSACTIONS_QUEUE_URL;
+          } else {
+            process.env.AWS_TRANSACTIONS_QUEUE_URL = urlAnterior;
+          }
+
+          if (esperaAnterior === undefined) {
+            delete process.env.SQS_WAIT_TIME_SECONDS;
+          } else {
+            process.env.SQS_WAIT_TIME_SECONDS = esperaAnterior;
+          }
+
+          if (visibilidadeAnterior === undefined) {
+            delete process.env.SQS_VISIBILITY_TIMEOUT_SECONDS;
+          } else {
+            process.env.SQS_VISIBILITY_TIMEOUT_SECONDS = visibilidadeAnterior;
+          }
+
+          cliente.destroy();
+        }
+      }
+    }
+  }, 20_000);
+
 });

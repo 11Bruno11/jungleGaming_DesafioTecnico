@@ -24,6 +24,8 @@ import {
   ReceiveMessageCommand,
 } from '@aws-sdk/client-sqs';
 import { ServicoConsumidorSqs } from '../../src/infrastructure/messaging/servico-consumidor-sqs.js';
+import { spawn } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
 
 const databaseUrl = process.env.DATABASE_URL_TEST;
 
@@ -48,6 +50,10 @@ if (nomeBanco !== 'app_test') {
 }
 
 const banco = new SQL(databaseUrl);
+
+const fixtureSigterm = fileURLToPath(
+    new URL('../fixtures/consumer-sigterm.ts', import.meta.url),
+);
 
 let orm: MikroORM;
 let servico: ServicoFinanceiro;
@@ -1123,6 +1129,7 @@ describe('reversões financeiras — PostgreSQL', () => {
     const carteiraFinal = await servico.consultarCarteira(carteira.id);
     expect(carteiraFinal.balance.amount).toBe('75.00');
   });
+
   test('rejeita REFUND quando a referência não é uma BET', async () => {
     const carteira = await criarCarteira('100.00');
     const ganho = {
@@ -1393,6 +1400,7 @@ describe('reversões financeiras — PostgreSQL', () => {
     const carteiraFinal = await servico.consultarCarteira(carteira.id);
     expect(carteiraFinal.balance.amount).toBe('100.00');
   });
+
   test('duas instâncias reprocessam a mesma referência sem duplicar o crédito', async () => {
     const carteira = await criarCarteira('100.00');
     const externalReferenceId = randomUUID();
@@ -2637,4 +2645,273 @@ describe('consumidor SQS — integração com MiniStack e PostgreSQL', () => {
     }
   }, 20_000);
 
+  test('SIGTERM aguarda o consumidor concluir o processamento e confirmar a mensagem', async () => {
+      const clienteTeste = new SQSClient({
+          endpoint: process.env.AWS_ENDPOINT ?? 'http://localhost:4566',
+          region: process.env.AWS_REGION ?? 'us-east-1',
+          credentials: {
+              accessKeyId: process.env.AWS_ACCESS_KEY_ID ?? 'test',
+              secretAccessKey: process.env.AWS_SECRET_ACCESS_KEY ?? 'test',
+          },
+      });
+
+      const nomeFila =
+          `wager-consumer-sigterm-${randomUUID().replaceAll('-', '')}.fifo`;
+
+      let urlFila: string | undefined;
+      let processo: ReturnType<typeof spawn> | undefined;
+
+      let saida = '';
+      let erros = '';
+
+      const urlAnterior = process.env.AWS_TRANSACTIONS_QUEUE_URL;
+      const esperaAnterior = process.env.SQS_WAIT_TIME_SECONDS;
+      const visibilidadeAnterior =
+          process.env.SQS_VISIBILITY_TIMEOUT_SECONDS;
+
+      const aguardarSaida = async (
+          condicao: () => boolean,
+          descricao: string,
+          timeoutMs = 15000,
+      ): Promise<void> => {
+          const inicio = Date.now();
+
+          while (!condicao()) {
+              if (Date.now() - inicio >= timeoutMs) {
+                  throw new Error(
+                      `Tempo esgotado aguardando ${descricao}.\n` +
+                      `Saída: ${saida}\nErros: ${erros}`,
+                  );
+              }
+
+              await new Promise<void>((resolver) => {
+                  setTimeout(resolver, 25);
+              });
+          }
+      };
+
+      try {
+          const criada = await clienteTeste.send(
+              new CreateQueueCommand({
+                  QueueName: nomeFila,
+                  Attributes: {
+                      FifoQueue: 'true',
+                      ContentBasedDeduplication: 'false',
+                      VisibilityTimeout: '120',
+                  },
+              }),
+          );
+
+          urlFila = criada.QueueUrl;
+
+          expect(urlFila).toBeDefined();
+
+          if (!urlFila) {
+              throw new Error('A fila de teste não retornou QueueUrl.');
+          }
+
+          const carteira = await criarCarteira('100.00');
+          const aposta = dadosAposta(carteira, '30.00');
+
+          const envio = await clienteTeste.send(
+              new SendMessageCommand({
+                  QueueUrl: urlFila,
+                  MessageBody: JSON.stringify({
+                      ...aposta,
+                      correlationId: 'correlation-consumer-sigterm',
+                  }),
+                  MessageGroupId: 'grupo-consumer-sigterm',
+                  MessageDeduplicationId: randomUUID(),
+              }),
+          );
+
+          expect(envio.MessageId).toBeDefined();
+
+          process.env.AWS_TRANSACTIONS_QUEUE_URL = urlFila;
+          process.env.SQS_WAIT_TIME_SECONDS = '0';
+          process.env.SQS_VISIBILITY_TIMEOUT_SECONDS = '120';
+
+          processo = spawn(
+              process.execPath,
+              ['run', fixtureSigterm],
+              {
+                  cwd: process.cwd(),
+                  env: {
+                      ...process.env,
+                      DATABASE_URL_TEST: databaseUrl,
+                      AWS_ENDPOINT:
+                          process.env.AWS_ENDPOINT ??
+                          'http://localhost:4566',
+                      AWS_REGION:
+                          process.env.AWS_REGION ?? 'us-east-1',
+                      AWS_ACCESS_KEY_ID:
+                          process.env.AWS_ACCESS_KEY_ID ?? 'test',
+                      AWS_SECRET_ACCESS_KEY:
+                          process.env.AWS_SECRET_ACCESS_KEY ?? 'test',
+                      AWS_TRANSACTIONS_QUEUE_URL: urlFila,
+                      SQS_WAIT_TIME_SECONDS: '0',
+                      SQS_VISIBILITY_TIMEOUT_SECONDS: '120',
+                  },
+                  stdio: ['ignore', 'pipe', 'pipe'],
+              },
+          );
+
+          processo.stdout.setEncoding('utf8');
+          processo.stderr.setEncoding('utf8');
+
+          processo.stdout.on('data', (dados: string) => {
+              saida += dados;
+          });
+
+          processo.stderr.on('data', (dados: string) => {
+              erros += dados;
+          });
+
+          const encerramento = new Promise<{
+              codigo: number | null;
+              sinal: NodeJS.Signals | null;
+          }>((resolver, rejeitar) => {
+              processo!.once('error', rejeitar);
+
+              processo!.once('close', (codigo, sinal) => {
+                  resolver({
+                      codigo,
+                      sinal,
+                  });
+              });
+          });
+
+          await aguardarSaida(
+              () => saida.includes('PROCESSAMENTO_INICIADO'),
+              'início do processamento da mensagem',
+          );
+
+          expect(saida).toContain('CONSUMIDOR_PRONTO');
+
+          expect(processo.kill('SIGTERM')).toBe(true);
+
+          await aguardarSaida(
+              () => saida.includes('PROCESSAMENTO_FINANCEIRO_CONCLUIDO'),
+              'conclusão do processamento financeiro',
+          );
+
+          const resultado = await Promise.race([
+              encerramento,
+              new Promise<never>((_, rejeitar) => {
+                  setTimeout(() => {
+                      rejeitar(
+                          new Error(
+                              'O consumidor não encerrou após concluir o processamento.',
+                          ),
+                      );
+                  }, 15000);
+              }),
+          ]);
+
+          expect(resultado.codigo).toBeNull();
+          expect(resultado.sinal).toBe('SIGTERM');
+
+          // Confirma que o processamento financeiro foi concluído.
+          const saldo = await banco.unsafe(
+              `SELECT balance::text AS balance
+              FROM wallets
+              WHERE id = $1`,
+              [carteira.id],
+          );
+
+          expect(saldo[0].balance).toBe('70.00');
+
+          const transacoes = await banco.unsafe(
+              `SELECT id, status
+              FROM wager_transactions
+              WHERE external_transaction_id = $1`,
+              [aposta.externalTransactionId],
+          );
+
+          expect(transacoes).toHaveLength(1);
+          expect(transacoes[0].status).toBe('PROCESSED');
+
+          const debitos = await banco.unsafe(
+              `SELECT COUNT(*)::int AS total
+              FROM wallet_ledger_entries
+              WHERE transaction_id = $1
+                AND direction = 'DEBIT'`,
+              [transacoes[0].id],
+          );
+
+          expect(debitos[0].total).toBe(1);
+
+          const inbox = await banco.unsafe(
+              `SELECT
+                  COUNT(*)::int AS total,
+                  COUNT(processed_at)::int AS processadas
+              FROM inbox_messages
+              WHERE consumer_name = $1
+                AND message_id = $2`,
+              ['wager-transactions-v1', envio.MessageId],
+          );
+
+          expect(inbox[0].total).toBe(1);
+          expect(inbox[0].processadas).toBe(1);
+
+          // O processo só encerrou depois de confirmar a mensagem.
+          const atributos = await clienteTeste.send(
+              new GetQueueAttributesCommand({
+                  QueueUrl: urlFila,
+                  AttributeNames: [
+                      'ApproximateNumberOfMessages',
+                      'ApproximateNumberOfMessagesNotVisible',
+                  ],
+              }),
+          );
+
+          expect(
+              Number(atributos.Attributes?.ApproximateNumberOfMessages ?? 0),
+          ).toBe(0);
+
+          expect(
+              Number(
+                  atributos.Attributes?.ApproximateNumberOfMessagesNotVisible ??
+                      0,
+              ),
+          ).toBe(0);
+      } finally {
+          if (
+              processo &&
+              processo.exitCode === null &&
+              processo.signalCode === null
+          ) {
+              processo.kill('SIGKILL');
+          }
+
+          if (urlFila) {
+              await clienteTeste.send(
+                  new DeleteQueueCommand({
+                      QueueUrl: urlFila,
+                  }),
+              ).catch(() => undefined);
+          }
+
+          await clienteTeste.destroy();
+
+          if (urlAnterior === undefined) {
+              delete process.env.AWS_TRANSACTIONS_QUEUE_URL;
+          } else {
+              process.env.AWS_TRANSACTIONS_QUEUE_URL = urlAnterior;
+          }
+
+          if (esperaAnterior === undefined) {
+              delete process.env.SQS_WAIT_TIME_SECONDS;
+          } else {
+              process.env.SQS_WAIT_TIME_SECONDS = esperaAnterior;
+          }
+
+          if (visibilidadeAnterior === undefined) {
+              delete process.env.SQS_VISIBILITY_TIMEOUT_SECONDS;
+          } else {
+              process.env.SQS_VISIBILITY_TIMEOUT_SECONDS =
+                  visibilidadeAnterior;
+          }
+      }
+  });
 });

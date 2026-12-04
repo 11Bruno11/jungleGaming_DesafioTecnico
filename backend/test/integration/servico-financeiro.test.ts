@@ -2811,8 +2811,8 @@ describe('consumidor SQS — integração com MiniStack e PostgreSQL', () => {
               }),
           ]);
 
-          expect(resultado.codigo).toBeNull();
-          expect(resultado.sinal).toBe('SIGTERM');
+          expect(resultado.codigo).toBe(0);
+          expect(resultado.sinal).toBeNull();
 
           // Confirma que o processamento financeiro foi concluído.
           const saldo = await banco.unsafe(

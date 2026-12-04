@@ -258,6 +258,102 @@ Os testes validam constraints do PostgreSQL, atomicidade financeira, idempotênc
 
 **Importante:** os testes de integração verificam o nome do banco de dados antes de executar operações de limpeza. Não configure `DATABASE_URL_TEST` para apontar para o banco de desenvolvimento.
 
+## Teste de carga (k6)
+
+O projeto possui um teste de carga HTTP implementado com Grafana k6, localizado em `backend/load-test/wagering.js`.
+
+O teste cria uma carteira para cada usuário virtual e executa apostas `BET` de R$ 1,00 com identificadores exclusivos. As requisições são distribuídas em round-robin entre três instâncias independentes da API.
+
+### Pré-requisitos
+
+- Docker em execução.
+- PostgreSQL, MiniStack e as três instâncias da API ativos.
+- As APIs disponíveis nas portas 3000, 3001 e 3002.
+- As três instâncias conectadas à mesma rede Docker `projeto_junglegaming_default`.
+
+Verifique a prontidão de cada instância:
+
+```powershell
+$portas = @(3000, 3001, 3002)
+
+foreach ($porta in $portas) {
+    Invoke-RestMethod "http://localhost:$porta/health/ready"
+}
+```
+
+### Executar o teste
+
+Execute os comandos dentro de `backend`.
+
+Piloto com um usuário virtual durante cinco segundos:
+
+```powershell
+docker run --rm `
+    --network projeto_junglegaming_default `
+    --mount "type=bind,source=$((Resolve-Path .\load-test).Path),target=/scripts,readonly" `
+    -e VUS=1 `
+    -e DURATION=5s `
+    grafana/k6:latest run /scripts/wagering.js
+```
+
+Teste principal com vinte usuários virtuais durante sessenta segundos:
+
+```powershell
+docker run --rm `
+    --network projeto_junglegaming_default `
+    --mount "type=bind,source=$((Resolve-Path .\load-test).Path),target=/scripts,readonly" `
+    -e VUS=20 `
+    -e DURATION=60s `
+    grafana/k6:latest run /scripts/wagering.js
+```
+
+A imagem utilizada na validação documentada foi `grafana/k6:v2.4.0`, identificada pelo digest:
+
+`sha256:3d8e5c7f1d53ec59408c2ffbd9943602a0985ffcbd4a2430ec00f3ffca89796e`
+
+### Parâmetros configuráveis
+
+| Variável | Padrão | Finalidade |
+|---|---|---|
+| `VUS` | `20` | Quantidade de usuários virtuais |
+| `DURATION` | `60s` | Duração do cenário de carga |
+| `API_URLS` | Três instâncias locais na rede Docker | Endereços das APIs separados por vírgula |
+
+O script cria carteiras no `setup`, com saldo inicial de R$ 1.000.000,00 por usuário virtual. Cada iteração executa uma aposta de R$ 1,00.
+
+### Critérios de aprovação
+
+- `http_req_failed`: taxa inferior a 1%.
+- `checks`: taxa superior a 99%.
+- `wager_failures`: taxa inferior a 1%.
+- `wager_duration`: percentil 95 inferior a 2.000 ms.
+
+Esses valores são critérios definidos para este teste, não SLAs ou garantias de desempenho em produção.
+
+### Resultados medidos
+
+Validação realizada em 03/12/2026:
+
+| Indicador | Piloto | Teste principal |
+|---|---:|---:|
+| Usuários virtuais | 1 | 20 |
+| Duração | 5 s | 60 s |
+| Apostas processadas | 646 | 35.149 |
+| Apostas por segundo | 128,17 | 584,25 |
+| Latência média | 7,36 ms | 33,68 ms |
+| Latência mediana | 6,64 ms | 30,31 ms |
+| Latência p90 | 8,74 ms | 52,32 ms |
+| Latência p95 | 10,71 ms | 63,24 ms |
+| Latência máxima | 45,85 ms | 290,26 ms |
+| Falhas nas apostas | 0% | 0% |
+| Checks aprovados | 100% | 100% |
+
+No teste principal, as vinte carteiras foram criadas com HTTP 201. As 35.149 apostas também retornaram HTTP 201, com status `PROCESSED` e identificador de transação.
+
+O total de requisições HTTP foi 35.169, incluindo as vinte requisições de criação de carteira.
+
+Os resultados representam uma execução no ambiente Docker local, com três instâncias da aplicação compartilhando PostgreSQL e MiniStack. Não representam capacidade máxima, benchmark de produção ou garantia de desempenho em outra infraestrutura.
+
 ## Qualidade e compilação
 
 ```powershell
@@ -296,6 +392,8 @@ projeto_JungleGaming/
 │   │   ├── infrastructure/    # Banco, SQS, métricas e saúde
 │   │   ├── interfaces/        # Controllers e interfaces HTTP
 │   │   └── migrations/        # Migrações versionadas
+│   ├── load-test/             # Testes de carga com k6
+│   │   └── wagering.js
 │   ├── test/
 │   │   ├── unit/
 │   │   ├── integration/

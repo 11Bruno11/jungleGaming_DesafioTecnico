@@ -481,7 +481,90 @@ As evidências demonstram:
 
 Esses testes são validações funcionais de concorrência distribuída. Não representam um benchmark de capacidade, throughput máximo ou teste de estresse prolongado.
 
-### 12.4 Testes E2E
+### 12.4 Teste de carga HTTP com k6
+
+Em 03/12/2026, foi executado um teste de carga HTTP utilizando Grafana k6 `v2.4.0`.
+
+A imagem utilizada foi identificada pelo digest:
+
+`grafana/k6@sha256:3d8e5c7f1d53ec59408c2ffbd9943602a0985ffcbd4a2430ec00f3ffca89796e`
+
+O teste utilizou a topologia de três instâncias independentes descrita na seção 2.1. As instâncias compartilharam o mesmo PostgreSQL e MiniStack.
+
+O script `backend/load-test/wagering.js` cria uma carteira por usuário virtual durante o `setup`. Cada usuário executa apostas `BET` de R$ 1,00, com identificadores externos e chaves de idempotência exclusivos.
+
+A seleção das instâncias é feita em round-robin, alternando entre as três URLs configuradas.
+
+#### Cenário A — piloto com um usuário virtual
+
+Configuração:
+
+- 1 usuário virtual.
+- Duração de 5 segundos.
+- Uma carteira criada antes do início das iterações.
+
+Resultados:
+
+| Indicador | Resultado |
+|---|---:|
+| Apostas processadas | 646 |
+| Vazão de apostas | 128,17 apostas/s |
+| Latência média | 7,36 ms |
+| Latência mediana | 6,64 ms |
+| Latência p90 | 8,74 ms |
+| Latência p95 | 10,71 ms |
+| Latência máxima | 45,85 ms |
+| Falhas nas apostas | 0% |
+| Checks aprovados | 100% |
+
+#### Cenário B — carga com vinte usuários virtuais
+
+Configuração:
+
+- 20 usuários virtuais simultâneos.
+- Duração de 60 segundos.
+- 20 carteiras criadas durante o `setup`.
+- Apostas de R$ 1,00 por iteração.
+- Distribuição das requisições entre as três instâncias.
+
+Resultados:
+
+| Indicador | Resultado |
+|---|---:|
+| Carteiras criadas | 20 |
+| Apostas processadas | 35.149 |
+| Requisições HTTP totais | 35.169 |
+| Vazão de apostas | 584,25 apostas/s |
+| Vazão HTTP total | 584,59 requisições/s |
+| Latência média das apostas | 33,68 ms |
+| Latência mediana | 30,31 ms |
+| Latência p90 | 52,32 ms |
+| Latência p95 | 63,24 ms |
+| Latência máxima | 290,26 ms |
+| Falhas nas apostas | 0% |
+| Falhas HTTP | 0% |
+| Checks aprovados | 100% |
+
+As vinte requisições de criação de carteira e as 35.149 requisições de aposta retornaram HTTP 201. Todas as apostas foram confirmadas com status `PROCESSED` e identificador de transação.
+
+Os quatro thresholds definidos no script foram aprovados:
+
+- `http_req_failed`: inferior a 1%.
+- `checks`: superior a 99%.
+- `wager_failures`: inferior a 1%.
+- `wager_duration`: p95 inferior a 2.000 ms.
+
+#### Interpretação e limites do benchmark
+
+O teste demonstra que, na execução realizada, as três instâncias processaram conjuntamente 35.149 apostas em sessenta segundos, sem falhas observadas e com latência p95 de 63,24 ms.
+
+A vazão medida de 584,25 apostas por segundo representa o resultado dessa configuração específica. Não deve ser interpretada como capacidade máxima do sistema.
+
+A execução foi realizada em ambiente local Docker. As três instâncias compartilharam o mesmo host, banco PostgreSQL e MiniStack. Portanto, o resultado não equivale a um benchmark de produção, não isola a capacidade individual de cada instância e não comprova escalabilidade horizontal ilimitada.
+
+Os critérios de latência e falha são thresholds do teste, não SLAs ou garantias operacionais.
+
+### 12.5 Testes E2E
 
 Comando:
 
@@ -489,18 +572,17 @@ Comando:
 
 Validam a inicialização HTTP e os endpoints de raiz, saúde e métricas. Os testes de saúde utilizam dependências simuladas para isolar os controllers.
 
-### 12.5 Compilação e lint
+### 12.6 Compilação e lint
 
 Comandos:
 
 - `bun run build`
 - `bun run lint`
 
-Na validação geral realizada em 04/12/2026:
+Na validação geral mais recente:
 
 - Build concluído com sucesso.
-- Suíte completa: 163 testes aprovados, 0 falhas e 501 verificações.
-- Integração: 56 testes aprovados, 0 falhas e 331 verificações.
+- Suíte completa: 164 testes aprovados, 0 falhas e 513 verificações.
 - Lint: 0 erros e 18 avisos `typescript(await-thenable)` em expectativas assíncronas dos testes.
 
 Os avisos do lint não foram ocultados pela remoção indiscriminada de `await`. Os testes assíncronos permanecem com suas esperas explícitas.
@@ -508,7 +590,7 @@ Os avisos do lint não foram ocultados pela remoção indiscriminada de `await`.
 ## 13. Limitações conhecidas
 
 - **Autenticação:** não implementada, conforme priorização do desafio. O `AuthGuard` está registrado globalmente, mas retorna `true` temporariamente e não valida tokens. A interface `ProvedorIdentidadePort` define um ponto de extensão para futura integração com provedor externo. Nesta entrega, os endpoints permanecem acessíveis sem autenticação.
-- **Teste de carga:** não foi realizado benchmark formal de throughput, latência sob carga prolongada ou capacidade máxima. Foram realizados testes funcionais de concorrência HTTP distribuída com 50 requisições simultâneas.
+- **Teste de carga:** foi executado benchmark local com k6, vinte usuários virtuais e duração de sessenta segundos. O resultado medido foi de 35.149 apostas, 584,25 apostas/s e latência p95 de 63,24 ms, sem falhas observadas. Os resultados e as limitações estão descritos na seção 12.4. Não representam capacidade máxima nem desempenho de produção.
 - **Entrega de eventos:** a integração PostgreSQL/SQS utiliza entrega pelo menos uma vez. A deduplicação FIFO possui janela limitada e não representa garantia geral de `exactly-once`.
 - **Lint:** existem 18 avisos `typescript(await-thenable)` em expectativas assíncronas dos testes, sem erros de lint.
 - **Persistência do MiniStack:** foi validada a restauração das filas após parada normal e reinicialização. Não foram validados cenários de corrupção do estado persistido ou falha de energia.

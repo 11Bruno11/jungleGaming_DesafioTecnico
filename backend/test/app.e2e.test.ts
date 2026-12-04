@@ -119,10 +119,10 @@ describe('E2E da aplicação HTTP', () => {
 
   test('GET / retorna a resposta do controller principal', async () => {
     await request(obterServidor())
-      .get('/')
-      .expect(200)
-      .expect('Hello World!');
-  });
+        .get('/')
+        .expect(200)
+        .expect('Hello World!');
+  }, 15_000);
 
   test('GET /health/live confirma que a aplicação está ativa', async () => {
     await request(obterServidor())

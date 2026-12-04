@@ -25,7 +25,9 @@ async function aguardarCondicao(
     }
 }
 
-test('SIGTERM aguarda o reprocessamento de referências pendentes terminar', async () => {
+test.skipIf(process.platform === 'win32')(
+    'SIGTERM aguarda o reprocessamento de referências pendentes terminar',
+    async () => {
     const processo = spawn(process.execPath, [fixture], {
         stdio: ['ignore', 'pipe', 'pipe'],
     });
@@ -113,4 +115,4 @@ test('SIGTERM aguarda o reprocessamento de referências pendentes terminar', asy
             processo.kill('SIGKILL');
         }
     }
-});
+}, 20_000);

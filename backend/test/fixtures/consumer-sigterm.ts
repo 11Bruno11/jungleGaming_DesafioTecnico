@@ -19,6 +19,10 @@ if (!databaseUrl) {
     throw new Error('DATABASE_URL_TEST não foi definida.');
 }
 
+process.on('SIGTERM', () => {
+    process.stdout.write('SIGTERM_RECEBIDO\n');
+});
+
 const orm = await MikroORM.init({
     driver: PostgreSqlDriver,
     clientUrl: databaseUrl,
@@ -32,6 +36,9 @@ const metricas = new MetricasService();
 const financeiro = new ServicoFinanceiro(orm, metricas);
 const consumidor = new ServicoConsumidorSqs(financeiro, metricas);
 
+const processarApostaOriginal =
+    ServicoFinanceiro.prototype.processarAposta.bind(financeiro);
+
 financeiro.processarAposta = async (...argumentos) => {
     process.stdout.write('PROCESSAMENTO_INICIADO\n');
 
@@ -39,22 +46,39 @@ financeiro.processarAposta = async (...argumentos) => {
         setTimeout(resolver, 1500);
     });
 
-    const resultado = await processarApostaOriginal(...argumentos);
+    process.stdout.write('CHAMANDO_PROCESSAMENTO_FINANCEIRO\n');
 
-    process.stdout.write('PROCESSAMENTO_FINANCEIRO_CONCLUIDO\n');
+    try {
+        const resultado = await processarApostaOriginal(...argumentos);
 
-    return resultado;
+        process.stdout.write('PROCESSAMENTO_FINANCEIRO_CONCLUIDO\n');
+
+        return resultado;
+    } catch (erro) {
+        process.stderr.write(
+            `PROCESSAMENTO_FINANCEIRO_ERRO: ${
+                erro instanceof Error
+                    ? `${erro.name}: ${erro.message}`
+                    : String(erro)
+            }\n`,
+        );
+
+        throw erro;
+    }
 };
-
-const processarApostaOriginal = ServicoFinanceiro.prototype.processarAposta.bind(
-    financeiro,
-);
 
 @Injectable()
 class EncerramentoTeste implements OnModuleDestroy {
     async onModuleDestroy(): Promise<void> {
+        process.stdout.write('HOOK_ENCERRAMENTO_INICIADO\n');
+
         await consumidor.onModuleDestroy();
+
+        process.stdout.write('CONSUMIDOR_ENCERRADO\n');
+
         await orm.close(true);
+
+        process.stdout.write('ORM_ENCERRADO\n');
     }
 }
 
@@ -82,3 +106,5 @@ const execucao = consumidor.consumirMensagens();
 process.stdout.write('CONSUMIDOR_PRONTO\n');
 
 await execucao;
+
+process.stdout.write('EXECUCAO_CONSUMIDOR_FINALIZADA\n');

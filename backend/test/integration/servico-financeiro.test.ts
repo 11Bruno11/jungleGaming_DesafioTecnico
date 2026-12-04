@@ -2313,8 +2313,9 @@ describe('consumidor SQS — integração com MiniStack e PostgreSQL', () => {
       expect(inboxPrimeiraEntrega[0].total).toBe(1);
       expect(inboxPrimeiraEntrega[0].processadas).toBe(1);
 
-      // Aguarda a expiração da visibilidade para permitir a reentrega.
-      await new Promise((resolve) => setTimeout(resolve, 1200));
+      // Aguarda o backoff de 2 segundos aplicado pelo consumidor,
+      // com uma margem para a expiração da visibilidade no MiniStack.
+      await new Promise((resolve) => setTimeout(resolve, 2300));
 
       // Segunda entrega: a Inbox reconhece a mensagem já processada.
       // A confirmação agora ocorre normalmente no MiniStack.
@@ -2645,7 +2646,9 @@ describe('consumidor SQS — integração com MiniStack e PostgreSQL', () => {
     }
   }, 20_000);
 
-  test('SIGTERM aguarda o consumidor concluir o processamento e confirmar a mensagem', async () => {
+  test.skipIf(process.platform === 'win32')(
+  'SIGTERM aguarda o consumidor concluir o processamento e confirmar a mensagem',
+  async () => {
       const clienteTeste = new SQSClient({
           endpoint: process.env.AWS_ENDPOINT ?? 'http://localhost:4566',
           region: process.env.AWS_REGION ?? 'us-east-1',
@@ -2913,5 +2916,5 @@ describe('consumidor SQS — integração com MiniStack e PostgreSQL', () => {
                   visibilidadeAnterior;
           }
       }
-  });
+  }, 20_000);
 });

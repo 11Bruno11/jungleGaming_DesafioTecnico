@@ -1,0 +1,100 @@
+name: CI - Jungle Gaming
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  validar:
+    name: Build, lint e testes
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: app
+          POSTGRES_PASSWORD: local_dev_only
+          POSTGRES_DB: app_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U app -d app_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+
+      ministack:
+        image: ministackorg/ministack
+        ports:
+          - 4566:4566
+
+    defaults:
+      run:
+        working-directory: backend
+
+    env:
+      NODE_ENV: test
+
+      DATABASE_HOST: localhost
+      DATABASE_PORT: 5432
+      DATABASE_USER: app
+      DATABASE_PASSWORD: local_dev_only
+      DATABASE_NAME: app_test
+      DATABASE_URL_TEST: postgres://app:local_dev_only@localhost:5432/app_test
+
+      AWS_ENDPOINT: http://localhost:4566
+      AWS_REGION: us-east-1
+      AWS_ACCESS_KEY_ID: test
+      AWS_SECRET_ACCESS_KEY: test
+
+      SQS_WAIT_TIME_SECONDS: 5
+      SQS_VISIBILITY_TIMEOUT_SECONDS: 120
+
+    steps:
+      - name: Baixar o código
+        uses: actions/checkout@v4
+
+      - name: Configurar Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1"
+
+      - name: Instalar dependências
+        run: bun install --frozen-lockfile
+
+      - name: Aguardar MiniStack
+        run: |
+          for tentativa in {1..60}; do
+            if curl -sS -o /dev/null http://localhost:4566; then
+              echo "MiniStack disponível."
+              exit 0
+            fi
+
+            echo "Aguardando MiniStack..."
+            sleep 2
+          done
+
+          echo "MiniStack não ficou disponível dentro do prazo."
+          exit 1
+
+      - name: Aplicar migrations no banco de testes
+        run: bun run migration:up
+
+      - name: Verificar compilação
+        run: bun run build
+
+      - name: Executar lint
+        run: bun run lint
+
+      - name: Executar suíte completa de testes
+        run: bun test
